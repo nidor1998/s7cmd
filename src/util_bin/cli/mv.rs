@@ -8,16 +8,36 @@
 use anyhow::{Result, anyhow};
 use tracing::{error, info};
 
+use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
+use url::Url;
+
 use s3util_rs::Config;
+use s3util_rs::storage::Storage;
 use s3util_rs::types::StoragePath;
 
-use super::{CopyPhase, ExitStatus, extract_keys, run_copy_phase};
+use super::{CopyPhase, ExitStatus, extract_keys, run_copy_phase_with};
 
 pub async fn run_mv(config: Config) -> Result<ExitStatus> {
-    check_not_self_move(&config)?;
+    let verify_distinct_objects = match check_not_self_move(&config)? {
+        SelfMoveCheck::Distinct => false,
+        SelfMoveCheck::Unproven => true,
+    };
 
-    let phase = run_copy_phase(config.clone()).await?;
+    let phase = run_copy_phase_with(config.clone(), verify_distinct_objects).await?;
     apply_mv_decision_tree(config, phase).await
+}
+
+/// What [`check_not_self_move`] could establish from the arguments alone.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SelfMoveCheck {
+    /// Source and target cannot be the same object.
+    Distinct,
+    /// The names differ but may still address one object (two spellings of
+    /// one endpoint, or a bucket reached through an access point). The copy
+    /// phase must compare the two objects before anything is transferred —
+    /// see [`ensure_distinct_objects`].
+    Unproven,
 }
 
 /// Reject `mv` when source and target resolve to the same S3 object.
@@ -30,7 +50,7 @@ pub async fn run_mv(config: Config) -> Result<ExitStatus> {
 /// `mv s3://b/dir/file s3://b/dir/` resolves to the source key itself.
 ///
 /// Two escapes keep legitimate moves working:
-/// - Different source/target endpoints are different services, where equal
+/// - Different source/target endpoints may be different services, where equal
 ///   bucket and key names still name two distinct objects (e.g. migrating
 ///   between two MinIO instances that share a bucket name). Credentials and
 ///   profiles are deliberately NOT compared: two profiles can address the
@@ -42,8 +62,18 @@ pub async fn run_mv(config: Config) -> Result<ExitStatus> {
 ///   bucket the copy overwrites the `null` version itself, and the delete
 ///   would then remove the object the copy just wrote.
 ///
+/// Names alone cannot always settle the question. Equal keys with either
+/// - the same bucket name on endpoints that are not provably the same
+///   (`http://127.0.0.1:9000` and `http://localhost:9000` may or may not be
+///   one server), or
+/// - a bucket name that is an access point ARN or alias (which addresses
+///   some other bucket's objects)
+///
+/// return [`SelfMoveCheck::Unproven`], and the copy phase then compares the
+/// two objects themselves before transferring anything.
+///
 /// Checked before the copy runs, so nothing is transferred or deleted.
-fn check_not_self_move(config: &Config) -> Result<()> {
+fn check_not_self_move(config: &Config) -> Result<SelfMoveCheck> {
     let (
         StoragePath::S3 {
             bucket: source_bucket,
@@ -55,15 +85,35 @@ fn check_not_self_move(config: &Config) -> Result<()> {
         },
     ) = (&config.source, &config.target)
     else {
-        return Ok(());
+        return Ok(SelfMoveCheck::Distinct);
     };
 
-    if source_bucket != target_bucket {
-        return Ok(());
+    let (source_key, target_key) = extract_keys(config)?;
+    if source_key != target_key {
+        return Ok(SelfMoveCheck::Distinct);
     }
 
-    // Endpoint comparison is textual and best-effort: two spellings of the
-    // same endpoint make the guard err on the side of allowing the move.
+    if config
+        .version_id
+        .as_deref()
+        .is_some_and(|version_id| version_id != "null")
+    {
+        return Ok(SelfMoveCheck::Distinct);
+    }
+
+    if source_bucket != target_bucket {
+        // Two ordinary bucket names are two buckets. An access point name
+        // stands for a bucket this command cannot see, which may be the one
+        // on the other side.
+        return Ok(
+            if is_access_point_name(source_bucket) || is_access_point_name(target_bucket) {
+                SelfMoveCheck::Unproven
+            } else {
+                SelfMoveCheck::Distinct
+            },
+        );
+    }
+
     let source_endpoint = config
         .source_client_config
         .as_ref()
@@ -72,21 +122,11 @@ fn check_not_self_move(config: &Config) -> Result<()> {
         .target_client_config
         .as_ref()
         .and_then(|c| c.endpoint_url.as_deref());
-    if source_endpoint != target_endpoint {
-        return Ok(());
-    }
-
-    let (source_key, target_key) = extract_keys(config)?;
-    if source_key != target_key {
-        return Ok(());
-    }
-
-    if config
-        .version_id
-        .as_deref()
-        .is_some_and(|version_id| version_id != "null")
-    {
-        return Ok(());
+    if !is_same_endpoint(source_endpoint, target_endpoint) {
+        // Different text is not proof of different services: host aliases,
+        // loopback spellings and an explicit default endpoint all reach the
+        // same server. Let the copy phase compare the objects.
+        return Ok(SelfMoveCheck::Unproven);
     }
 
     Err(anyhow!(
@@ -95,6 +135,136 @@ fn check_not_self_move(config: &Config) -> Result<()> {
          would delete the object it just wrote; use cp to rewrite an object \
          in place"
     ))
+}
+
+/// True when `bucket` is an access point ARN or alias rather than a bucket
+/// name: such a name addresses the objects of some other bucket.
+fn is_access_point_name(bucket: &str) -> bool {
+    bucket.starts_with("arn:")
+        || bucket.ends_with("-s3alias")
+        || bucket.ends_with("--op-s3")
+        || bucket.ends_with("--xa-s3")
+        || bucket.ends_with(".mrap")
+}
+
+/// True when the two endpoint settings certainly name the same service:
+/// both unset, or URLs equal after normalizing scheme and host case, the
+/// scheme's default port, numeric host spellings and a trailing slash.
+fn is_same_endpoint(source: Option<&str>, target: Option<&str>) -> bool {
+    match (source, target) {
+        (None, None) => true,
+        (Some(source), Some(target)) => {
+            if source == target {
+                return true;
+            }
+            match (Url::parse(source), Url::parse(target)) {
+                (Ok(source), Ok(target)) => {
+                    source.scheme() == target.scheme()
+                        && source.host() == target.host()
+                        && source.port_or_known_default() == target.port_or_known_default()
+                        && source.path().trim_end_matches('/')
+                            == target.path().trim_end_matches('/')
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Second stage of the self-move guard, for the cases
+/// [`check_not_self_move`] reports as [`SelfMoveCheck::Unproven`]: compare
+/// the target object with the source object before anything is transferred.
+///
+/// - Target absent: the two names cannot address one object. Proceed.
+/// - Target present with the same ETag, size, last-modified time and
+///   version id as the source: treated as the same object. Refuse.
+/// - Target present and different in any of those: distinct. Proceed.
+/// - Target or source cannot be inspected: refuse. Deleting the source
+///   without knowing it is not the copy just written is the data-loss case
+///   this guard exists for.
+///
+/// Two genuinely distinct objects with identical content written within the
+/// same second are refused too; that is the safe direction.
+pub(super) async fn ensure_distinct_objects(
+    config: &Config,
+    source: &Storage,
+    target: &Storage,
+    source_key: &str,
+    target_key: &str,
+) -> Result<()> {
+    let target_head = match target
+        .head_object(
+            target_key,
+            None,
+            None,
+            None,
+            config.target_sse_c.clone(),
+            config.target_sse_c_key.clone(),
+            config.target_sse_c_key_md5.clone(),
+        )
+        .await
+    {
+        Ok(head) => head,
+        Err(e) if is_head_object_not_found(&e) => return Ok(()),
+        Err(e) => {
+            return Err(anyhow!(
+                "cannot verify that the mv source and target are different objects \
+                 (inspecting the target failed: {e:#}); nothing was copied or deleted. \
+                 Use cp, then rm the source once the copy is confirmed"
+            ));
+        }
+    };
+
+    let source_head = match source
+        .head_object(
+            source_key,
+            config.version_id.clone(),
+            None,
+            None,
+            config.source_sse_c.clone(),
+            config.source_sse_c_key.clone(),
+            config.source_sse_c_key_md5.clone(),
+        )
+        .await
+    {
+        Ok(head) => head,
+        // The transfer reports a missing source with its own message.
+        Err(e) if is_head_object_not_found(&e) => return Ok(()),
+        Err(e) => {
+            return Err(anyhow!(
+                "cannot verify that the mv source and target are different objects \
+                 (inspecting the source failed: {e:#}); nothing was copied or deleted"
+            ));
+        }
+    };
+
+    if is_same_object_identity(&source_head, &target_head) {
+        return Err(anyhow!(
+            "cannot mv an object onto itself: the source and target names differ, \
+             but both lead to an object with the same ETag, size, last-modified \
+             time and version id. mv is copy-then-delete, so this would delete \
+             the object it just wrote; nothing was copied or deleted. If these \
+             really are two separate objects, use cp and then rm the source"
+        ));
+    }
+    Ok(())
+}
+
+/// True when two HEAD results describe what must be assumed to be one
+/// object: every identifying attribute S3 reports is equal.
+fn is_same_object_identity(source: &HeadObjectOutput, target: &HeadObjectOutput) -> bool {
+    source.e_tag() == target.e_tag()
+        && source.content_length() == target.content_length()
+        && source.last_modified() == target.last_modified()
+        && source.version_id() == target.version_id()
+}
+
+/// True when a `head_object` failure means "no such object" (HTTP 404).
+fn is_head_object_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<SdkError<HeadObjectError>>()
+        .and_then(|sdk| sdk.as_service_error())
+        .is_some_and(|service| service.is_not_found())
 }
 
 async fn apply_mv_decision_tree(config: Config, phase: CopyPhase) -> Result<ExitStatus> {
@@ -682,6 +852,188 @@ mod tests {
         config.version_id = Some("null".to_string());
 
         assert!(check_not_self_move(&config).is_err());
+    }
+
+    fn self_move_config_with_endpoints(source: Option<&str>, target: Option<&str>) -> Config {
+        let mut config = self_move_shaped_config();
+        config.source_client_config = Some(client_config_with_endpoint(source));
+        config.target_client_config = Some(client_config_with_endpoint(target));
+        config
+    }
+
+    /// Spellings that a URL parser proves equal are the same service, so the
+    /// guard must fire without any request: scheme/host case, the scheme's
+    /// default port, a trailing slash, and numeric host forms.
+    #[test]
+    fn self_move_on_equivalent_endpoint_spellings_is_rejected() {
+        let cases = [
+            ("http://minio:9000", "http://minio:9000/"),
+            ("http://minio:9000", "HTTP://MINIO:9000"),
+            ("http://minio", "http://minio:80"),
+            ("https://minio", "https://minio:443/"),
+            ("http://127.0.0.1:9000", "http://127.1:9000"),
+            ("http://minio:9000/base", "http://minio:9000/base/"),
+        ];
+        for (source, target) in cases {
+            let config = self_move_config_with_endpoints(Some(source), Some(target));
+            assert!(
+                check_not_self_move(&config).is_err(),
+                "{source} and {target} are one endpoint; the guard must fire"
+            );
+        }
+    }
+
+    /// Endpoints that differ after normalization may or may not be one
+    /// server (`localhost` vs `127.0.0.1`, DNS aliases, an explicit default
+    /// endpoint). The guard must neither reject a possible migration nor
+    /// wave the move through: it hands over to the object comparison.
+    #[test]
+    fn same_names_on_unproven_endpoints_require_object_comparison() {
+        let cases = [
+            (Some("http://127.0.0.1:9000"), Some("http://localhost:9000")),
+            (
+                Some("http://old-storage:9000"),
+                Some("http://new-storage:9000"),
+            ),
+            (Some("http://minio:9000"), Some("http://minio:9001")),
+            (Some("http://minio:9000"), Some("https://minio:9000")),
+            (None, Some("https://s3.us-east-1.amazonaws.com")),
+            (Some("not a url"), Some("also not a url")),
+        ];
+        for (source, target) in cases {
+            let config = self_move_config_with_endpoints(source, target);
+            assert_eq!(
+                check_not_self_move(&config).unwrap(),
+                SelfMoveCheck::Unproven,
+                "{source:?} vs {target:?}"
+            );
+        }
+    }
+
+    /// Different keys never need the comparison, whatever the endpoints are.
+    #[test]
+    fn different_keys_on_unproven_endpoints_are_distinct() {
+        let mut config = self_move_config_with_endpoints(
+            Some("http://127.0.0.1:9000"),
+            Some("http://localhost:9000"),
+        );
+        config.target = StoragePath::S3 {
+            bucket: "b".to_string(),
+            prefix: "dir/other.txt".to_string(),
+        };
+
+        assert_eq!(
+            check_not_self_move(&config).unwrap(),
+            SelfMoveCheck::Distinct
+        );
+    }
+
+    /// Two ordinary bucket names with the same key are the everyday
+    /// bucket-to-bucket move and must not cost extra requests.
+    #[test]
+    fn same_key_in_two_ordinary_buckets_is_distinct() {
+        let mut config = self_move_shaped_config();
+        config.target = StoragePath::S3 {
+            bucket: "other-bucket".to_string(),
+            prefix: "dir/file.txt".to_string(),
+        };
+
+        assert_eq!(
+            check_not_self_move(&config).unwrap(),
+            SelfMoveCheck::Distinct
+        );
+    }
+
+    /// An access point ARN or alias addresses another bucket's objects —
+    /// possibly the bucket named on the other side — so equal keys need the
+    /// object comparison, on either side.
+    #[test]
+    fn same_key_through_an_access_point_requires_object_comparison() {
+        let access_points = [
+            "arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap",
+            "my-ap-0123456789abcdef0123456789abcdef-s3alias",
+            "my-ap-0123456789abcdef--op-s3",
+            "my-ap--usw2-az1--xa-s3",
+            "mfzwi23gnjvgw.mrap",
+        ];
+        for access_point in access_points {
+            for access_point_is_source in [true, false] {
+                let mut config = self_move_shaped_config();
+                let side = StoragePath::S3 {
+                    bucket: access_point.to_string(),
+                    prefix: "dir/file.txt".to_string(),
+                };
+                if access_point_is_source {
+                    config.source = side;
+                } else {
+                    config.target = side;
+                }
+                assert_eq!(
+                    check_not_self_move(&config).unwrap(),
+                    SelfMoveCheck::Unproven,
+                    "{access_point} (source={access_point_is_source})"
+                );
+            }
+        }
+    }
+
+    fn head(e_tag: &str, size: i64, modified_secs: i64, version: Option<&str>) -> HeadObjectOutput {
+        HeadObjectOutput::builder()
+            .e_tag(e_tag)
+            .content_length(size)
+            .last_modified(aws_smithy_types::DateTime::from_secs(modified_secs))
+            .set_version_id(version.map(String::from))
+            .build()
+    }
+
+    #[test]
+    fn identical_head_results_are_one_object() {
+        assert!(is_same_object_identity(
+            &head("\"abc\"", 4, 1_700_000_000, None),
+            &head("\"abc\"", 4, 1_700_000_000, None),
+        ));
+        assert!(is_same_object_identity(
+            &head("\"abc\"", 4, 1_700_000_000, Some("v1")),
+            &head("\"abc\"", 4, 1_700_000_000, Some("v1")),
+        ));
+    }
+
+    #[test]
+    fn head_results_differing_in_any_attribute_are_two_objects() {
+        let source = head("\"abc\"", 4, 1_700_000_000, Some("v1"));
+        for target in [
+            head("\"abd\"", 4, 1_700_000_000, Some("v1")),
+            head("\"abc\"", 5, 1_700_000_000, Some("v1")),
+            head("\"abc\"", 4, 1_700_000_001, Some("v1")),
+            head("\"abc\"", 4, 1_700_000_000, Some("v2")),
+            head("\"abc\"", 4, 1_700_000_000, None),
+        ] {
+            assert!(!is_same_object_identity(&source, &target), "{target:?}");
+        }
+    }
+
+    /// Only a HEAD 404 proves the target is absent; any other failure
+    /// (access denied, transport) must not be read as "not found".
+    #[test]
+    fn only_a_head_404_counts_as_not_found() {
+        use aws_sdk_s3::types::error::NotFound;
+        use aws_smithy_runtime_api::http::{Response, StatusCode};
+        use aws_smithy_types::body::SdkBody;
+
+        let response =
+            |status: u16| Response::new(StatusCode::try_from(status).unwrap(), SdkBody::empty());
+
+        let not_found: SdkError<HeadObjectError> = SdkError::service_error(
+            HeadObjectError::NotFound(NotFound::builder().build()),
+            response(404),
+        );
+        assert!(is_head_object_not_found(&anyhow::Error::from(not_found)));
+
+        let denied: SdkError<HeadObjectError> =
+            SdkError::service_error(HeadObjectError::unhandled("AccessDenied"), response(403));
+        assert!(!is_head_object_not_found(&anyhow::Error::from(denied)));
+
+        assert!(!is_head_object_not_found(&anyhow!("connection refused")));
     }
 
     /// The guard must be wired into `run_mv` itself, not merely exist as a

@@ -324,6 +324,26 @@ pub(crate) fn worse_of(a: i32, b: i32) -> i32 {
     }
 }
 
+/// Fold an interruption into the batch exit code.
+///
+/// A line cut short by Ctrl-C reports 130 itself, but a line with no
+/// Ctrl-C handling of its own (`rm`, `head-bucket`, the `get-*` / `put-*` /
+/// `delete-*` commands) runs to completion and reports 0, and a Ctrl-C
+/// between two lines reaches no line at all. Without this, such a run
+/// exited 0 although lines never ran, and a caller checking only the exit
+/// status (`s7cmd batch-run a.txt && next-step`) took it for complete.
+///
+/// So: interrupted with at least one line left unrun → at least 130. A
+/// worse code from a line that ran still wins through `worse_of`, and a
+/// Ctrl-C that arrived after every line had run changes nothing.
+fn with_interrupt(worst: i32, interrupt: &Interrupt, summary: &Summary) -> i32 {
+    if summary.skipped > 0 && interrupt.load(Ordering::SeqCst) {
+        worse_of(worst, 130)
+    } else {
+        worst
+    }
+}
+
 /// Shared interrupt flag. Set by the SIGINT handler installed in
 /// `batch_run::run`; checked by both executors to stop spawning new
 /// commands. Per-subcommand cancellation tokens (registered inside
@@ -375,7 +395,7 @@ pub async fn run_sequential(
 
     finish_or_abandon(&progress, &summary);
     summary.elapsed = start.elapsed();
-    (worst, summary)
+    (with_interrupt(worst, &interrupt, &summary), summary)
 }
 
 pub async fn run_parallel(
@@ -485,7 +505,7 @@ pub async fn run_parallel(
         }
     }
     summary.elapsed = start.elapsed();
-    (worst, summary)
+    (with_interrupt(worst, &interrupt, &summary), summary)
 }
 
 /// Streaming sequential executor. Identical semantics to
@@ -528,7 +548,7 @@ pub async fn run_sequential_streaming(
 
     finish_or_abandon(&progress, &summary);
     summary.elapsed = start.elapsed();
-    (worst, summary)
+    (with_interrupt(worst, &interrupt, &summary), summary)
 }
 
 /// Streaming parallel executor. Identical semantics to [`run_parallel`],
@@ -663,7 +683,7 @@ pub async fn run_parallel_streaming(
         }
     }
     summary.elapsed = start.elapsed();
-    (worst, summary)
+    (with_interrupt(worst, &interrupt, &summary), summary)
 }
 
 /// Count the lines left in the channel as skipped. With `close` (see
@@ -873,7 +893,8 @@ mod tests {
             already_interrupted(),
         )
         .await;
-        assert_eq!(code, 0);
+        // Lines were left unrun because of the interrupt: never exit 0.
+        assert_eq!(code, 130);
         assert_eq!(summary.ok, 0);
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.skipped, 3);
@@ -1020,7 +1041,8 @@ mod tests {
             already_interrupted(),
         )
         .await;
-        assert_eq!(code, 0);
+        // Lines were left unrun because of the interrupt: never exit 0.
+        assert_eq!(code, 130);
         assert_eq!(summary.ok, 0);
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.skipped, 3);
@@ -1612,6 +1634,152 @@ mod tests {
         assert_eq!(panic_message(&*payload), "unknown panic payload");
     }
 
+    // ---- interruption reaches the exit code ----
+    //
+    // A line with no Ctrl-C handling of its own completes with its normal
+    // code after SIGINT. The batch must still not exit 0 when the interrupt
+    // left later lines unrun.
+
+    /// Dispatch fn that returns `codes` in order and sets `interrupt` while
+    /// the `interrupt_on_call`-th call (1-based) is running — a SIGINT that
+    /// lands during a line which then completes normally.
+    fn interrupting_dispatch(
+        codes: Vec<i32>,
+        interrupt: Interrupt,
+        interrupt_on_call: usize,
+    ) -> DispatchFn {
+        let codes = Arc::new(tokio::sync::Mutex::new(codes.into_iter().enumerate()));
+        Arc::new(move |_cmd: Cmd| {
+            let codes = Arc::clone(&codes);
+            let interrupt = Arc::clone(&interrupt);
+            Box::pin(async move {
+                let mut g = codes.lock().await;
+                let (idx, code) = g.next().expect("not enough fake codes");
+                if idx + 1 == interrupt_on_call {
+                    interrupt.store(true, Ordering::SeqCst);
+                }
+                code
+            })
+        })
+    }
+
+    fn channel_of(lines: Vec<PreparedLine>) -> tokio::sync::mpsc::UnboundedReceiver<PreparedLine> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for line in lines {
+            tx.send(line).unwrap();
+        }
+        rx
+    }
+
+    #[tokio::test]
+    async fn sequential_interrupt_during_a_successful_line_exits_130() {
+        let interrupt = no_interrupt();
+        let (code, summary) = run_sequential(
+            make_lines(3),
+            opts(1, Some(1)),
+            interrupting_dispatch(vec![0], Arc::clone(&interrupt), 1),
+            interrupt,
+        )
+        .await;
+        assert_eq!(code, 130);
+        assert_eq!(summary.ok, 1);
+        assert_eq!(summary.skipped, 2);
+    }
+
+    #[tokio::test]
+    async fn sequential_streaming_interrupt_during_a_successful_line_exits_130() {
+        let interrupt = no_interrupt();
+        let (code, summary) = run_sequential_streaming(
+            channel_of(make_lines(3)),
+            opts(1, Some(1)),
+            interrupting_dispatch(vec![0], Arc::clone(&interrupt), 1),
+            interrupt,
+        )
+        .await;
+        assert_eq!(code, 130);
+        assert_eq!(summary.ok, 1);
+        assert_eq!(summary.skipped, 2);
+    }
+
+    #[tokio::test]
+    async fn parallel_interrupt_during_a_successful_line_exits_130() {
+        let interrupt = no_interrupt();
+        // Two workers, so the spawn loop parks on the semaphore for line 3
+        // and sees the interrupt when a slot frees.
+        let (code, summary) = run_parallel(
+            make_lines(4),
+            opts(2, Some(1)),
+            interrupting_dispatch(vec![0, 0], Arc::clone(&interrupt), 1),
+            interrupt,
+        )
+        .await;
+        assert_eq!(code, 130);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.ok + summary.skipped, 4);
+        assert!(summary.skipped >= 2, "skipped={}", summary.skipped);
+    }
+
+    #[tokio::test]
+    async fn parallel_streaming_interrupt_during_a_successful_line_exits_130() {
+        let interrupt = no_interrupt();
+        let (code, summary) = run_parallel_streaming(
+            channel_of(make_lines(4)),
+            opts(2, Some(1)),
+            interrupting_dispatch(vec![0, 0], Arc::clone(&interrupt), 1),
+            interrupt,
+        )
+        .await;
+        assert_eq!(code, 130);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.ok + summary.skipped, 4);
+        assert!(summary.skipped >= 2, "skipped={}", summary.skipped);
+    }
+
+    /// A Ctrl-C during the last line left nothing unrun: the batch is
+    /// complete and its exit code is what the lines produced.
+    #[tokio::test]
+    async fn interrupt_during_the_last_line_keeps_the_lines_exit_code() {
+        let interrupt = no_interrupt();
+        let (code, summary) = run_sequential(
+            make_lines(2),
+            opts(1, Some(1)),
+            interrupting_dispatch(vec![0, 0], Arc::clone(&interrupt), 2),
+            interrupt,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(summary.ok, 2);
+        assert_eq!(summary.skipped, 0);
+
+        let interrupt = no_interrupt();
+        let (code, summary) = run_sequential_streaming(
+            channel_of(make_lines(2)),
+            opts(1, Some(1)),
+            interrupting_dispatch(vec![0, 0], Arc::clone(&interrupt), 2),
+            interrupt,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(summary.skipped, 0);
+    }
+
+    /// A real failure among the lines that ran still outranks 130.
+    #[tokio::test]
+    async fn interrupt_does_not_hide_a_worse_exit_code() {
+        let interrupt = no_interrupt();
+        let (code, summary) = run_sequential(
+            make_lines(3),
+            opts(1, None),
+            interrupting_dispatch(vec![1, 0], Arc::clone(&interrupt), 2),
+            interrupt,
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.ok, 1);
+        assert_eq!(summary.skipped, 1);
+    }
+
     // ---- interrupt-mid-spawn-loop in parallel executors ----
     //
     // When `interrupt` is already set when the spawn loop starts, the
@@ -1628,7 +1796,8 @@ mod tests {
             already_interrupted(),
         )
         .await;
-        assert_eq!(code, 0);
+        // Lines were left unrun because of the interrupt: never exit 0.
+        assert_eq!(code, 130);
         assert_eq!(summary.ok, 0);
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.skipped, 3);
@@ -1648,7 +1817,8 @@ mod tests {
             already_interrupted(),
         )
         .await;
-        assert_eq!(code, 0);
+        // Lines were left unrun because of the interrupt: never exit 0.
+        assert_eq!(code, 130);
         assert_eq!(summary.ok, 0);
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.skipped, 3);

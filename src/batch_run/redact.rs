@@ -53,7 +53,9 @@ pub(crate) fn redact_secrets(raw: &str) -> Cow<'_, str> {
     if !SECRET_FLAG_SUBSTRINGS.iter().any(|s| raw.contains(s)) {
         return Cow::Borrowed(raw);
     }
-    match shlex::split(raw) {
+    // Same word splitting as the parser, so the flag/value pairing matches
+    // what the line would actually run with.
+    match super::parser::split_words(raw) {
         // Substring matched but no token was actually a secret *flag* value
         // (e.g. a key literally named `access-key.txt`): nothing masked, so
         // return the original line untouched.

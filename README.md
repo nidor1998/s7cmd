@@ -343,7 +343,13 @@ Usage: s7cmd batch-run [OPTIONS] <FILE>
 
 **Input format.** One command per line. Each line is tokenized with
 shell-style quoting (POSIX `shlex`), so quoted arguments with
-spaces work as expected. Blank lines are ignored. Lines whose first
+spaces work as expected. On Windows a backslash is always an ordinary
+character, so native paths such as `C:\data\report.csv` and
+`\\server\share\f` can be written as they are; nothing is special
+inside single or double quotes there, so a word that must contain one
+kind of quote is written inside the other kind. On other platforms a
+backslash escapes the next character, as in a POSIX shell. Blank lines
+are ignored. Lines whose first
 non-whitespace character is `#` are treated as comments and skipped.
 Each line is parsed as if it were a top-level s7cmd invocation
 *without* the leading `s7cmd` — i.e. start with the subcommand name:
@@ -402,7 +408,11 @@ is the worst seen across all executed commands, ranked by severity
 rather than numeric value: `1` (error) > `2` (invalid args) > `3`
 (warning) > `4` (not found) > any other non-zero (e.g. `130`
 SIGINT) > `0`. So a run mixing exit `1` and exit `130` exits `1`,
-not `130`.
+not `130`. A run stopped by Ctrl-C that left at least one line unrun
+never exits `0`: it exits `130` unless a line that ran produced a
+higher-ranked code, even when the line running at the time has no
+Ctrl-C handling of its own and completed normally. A Ctrl-C that
+arrives after every line has run does not change the exit code.
 
 Lines that can't be parsed or validated (quoting errors, unknown
 subcommands, missing or invalid arguments, empty commands) count as
@@ -635,7 +645,9 @@ signal disposition — which shells also report as `130`. At `clean`'s
 confirmation prompt, Ctrl-C likewise terminates immediately via the
 default handler. Inside `batch-run`, an interrupted line is bucketed
 `skipped (exit 130)` and the batch exit code follows the severity
-ranking described in the `batch-run` section above.
+ranking described in the `batch-run` section above. A batch that
+Ctrl-C stopped before all of its lines had run exits at least `130`,
+whichever kind of line was running.
 
 ## Security assumptions
 

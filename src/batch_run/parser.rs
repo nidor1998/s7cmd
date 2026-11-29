@@ -32,16 +32,82 @@ pub enum ParsedLineKind {
     TokenizeError(String),
 }
 
+/// Split a script line into words under the platform's quoting rules.
+/// `None` means the quoting is malformed (an unclosed quote, or on
+/// non-Windows a trailing backslash).
+///
+/// - Everywhere but Windows: POSIX shell rules (`shlex`), where a backslash
+///   escapes the next character.
+/// - Windows: [`split_words_literal_backslash`]. Under POSIX rules the
+///   native path in `cp C:\data\report.csv s3://b/k` lost its backslashes
+///   and became `C:datareport.csv` — a different, drive-relative path, with
+///   no error. `sync C:\data\ s3://b/ --delete` would then have synced (and
+///   deleted against) the wrong directory.
+pub(crate) fn split_words(line: &str) -> Option<Vec<String>> {
+    if cfg!(windows) {
+        split_words_literal_backslash(line)
+    } else {
+        shlex::split(line)
+    }
+}
+
+/// Word splitting for Windows scripts: the same as the POSIX rules except
+/// that a backslash is always an ordinary character.
+///
+/// - Words are separated by spaces and tabs.
+/// - `'...'` and `"..."` group text, including spaces, into the current
+///   word. Nothing is special inside either kind of quote, so a word that
+///   must contain one kind of quote is written inside the other kind.
+/// - `#` at the start of a word starts a comment that runs to the end of
+///   the line.
+///
+/// Returns `None` for an unclosed quote.
+pub(crate) fn split_words_literal_backslash(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    // Distinguishes "no word started" from an empty word (`""`).
+    let mut in_word = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        closing if closing == c => break,
+                        quoted => word.push(quoted),
+                    }
+                }
+            }
+            ' ' | '\t' | '\n' | '\r' => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '#' if !in_word => break,
+            other => {
+                in_word = true;
+                word.push(other);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Some(words)
+}
+
 /// Tokenize a single line. Returns:
 ///   - `Ok(Some(argv))` if the line is a real command (with `"s7cmd"` prepended)
 ///   - `Ok(None)` if the line is blank or a comment
-///   - `Err` if shlex rejects it (unbalanced quotes, etc.)
+///   - `Err` if the quoting is malformed (unbalanced quotes, etc.)
 pub fn tokenize_line(line: &str) -> Result<Option<Vec<String>>> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(None);
     }
-    let tokens = shlex::split(trimmed).ok_or_else(|| anyhow!("malformed quoting"))?;
+    let tokens = split_words(trimmed).ok_or_else(|| anyhow!("malformed quoting"))?;
     if tokens.is_empty() {
         return Ok(None);
     }
@@ -189,6 +255,114 @@ pub(crate) fn too_long_err() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- Windows word splitting ----
+
+    fn words(line: &str) -> Vec<String> {
+        split_words_literal_backslash(line).expect("well-formed line")
+    }
+
+    /// The defect: native Windows paths must survive tokenization intact.
+    #[test]
+    fn literal_backslash_keeps_windows_paths() {
+        assert_eq!(
+            words(r"cp C:\data\report.csv s3://bucket/report.csv"),
+            ["cp", r"C:\data\report.csv", "s3://bucket/report.csv"]
+        );
+        assert_eq!(
+            words(r"sync C:\data\ s3://b/ --delete"),
+            ["sync", r"C:\data\", "s3://b/", "--delete"]
+        );
+        // UNC paths and doubled separators are passed through untouched.
+        assert_eq!(
+            words(r"cp \\server\share\f.txt s3://b/f.txt"),
+            ["cp", r"\\server\share\f.txt", "s3://b/f.txt"]
+        );
+        assert_eq!(words(r"cp C:\\a\\b s3://b/k")[1], r"C:\\a\\b");
+    }
+
+    #[test]
+    fn literal_backslash_inside_quotes_is_kept() {
+        assert_eq!(
+            words(r#"cp "C:\my data\report.csv" s3://b/k"#),
+            ["cp", r"C:\my data\report.csv", "s3://b/k"]
+        );
+        // A directory path ending in a backslash right before the closing
+        // quote: the quote still closes.
+        assert_eq!(
+            words(r#"sync "C:\my data\" s3://b/"#),
+            ["sync", r"C:\my data\", "s3://b/"]
+        );
+        assert_eq!(
+            words(r"cp 'C:\my data\f' s3://b/k"),
+            ["cp", r"C:\my data\f", "s3://b/k"]
+        );
+    }
+
+    #[test]
+    fn literal_backslash_quote_rules() {
+        // Each kind of quote is literal inside the other.
+        assert_eq!(
+            words(r#"a "it's" 'say "hi"'"#),
+            ["a", "it's", r#"say "hi""#]
+        );
+        // Quoted parts join the word they touch; empty quotes are a word.
+        assert_eq!(
+            words(r#"pre"mid dle"post "" ''"#),
+            ["premid dlepost", "", ""]
+        );
+        // Unclosed quotes are malformed.
+        assert_eq!(split_words_literal_backslash(r#"cp "unterminated"#), None);
+        assert_eq!(split_words_literal_backslash("cp 'unterminated"), None);
+    }
+
+    #[test]
+    fn literal_backslash_whitespace_and_comments() {
+        assert_eq!(words("  a \t b  "), ["a", "b"]);
+        assert!(words("").is_empty());
+        assert!(words("   ").is_empty());
+        assert_eq!(words("a b # trailing comment"), ["a", "b"]);
+        // `#` inside a word or a quote is not a comment.
+        assert_eq!(words("cp a#b 'c #d'"), ["cp", "a#b", "c #d"]);
+    }
+
+    /// Lines without a backslash must tokenize exactly as they do under the
+    /// POSIX rules, so scripts behave the same on every platform.
+    #[test]
+    fn literal_backslash_agrees_with_posix_rules_when_no_backslash() {
+        for line in [
+            "create-bucket s3://b",
+            "cp ./a.txt s3://b/dir/a.txt --storage-class STANDARD_IA",
+            r#"put-object-tagging s3://b/k --tagging "a=b&c=d e""#,
+            "cp 'my file.txt' s3://b/'my key'",
+            r#"cp a"b c"d ''"" x"#,
+            "rm s3://b/k # comment",
+            "rm s3://b/k#notcomment",
+            "  rm\ts3://b/k  ",
+            "",
+            "# only a comment",
+            r#"cp "unterminated"#,
+            "cp 'unterminated",
+        ] {
+            assert_eq!(
+                split_words_literal_backslash(line),
+                shlex::split(line),
+                "line: {line:?}"
+            );
+        }
+    }
+
+    /// The platform switch itself: POSIX escapes stay in force off Windows.
+    #[test]
+    fn split_words_follows_the_platform() {
+        let line = r"cp C:\data\f s3://b/k";
+        let expected_source = if cfg!(windows) {
+            r"C:\data\f"
+        } else {
+            "C:dataf"
+        };
+        assert_eq!(split_words(line).unwrap()[1], expected_source);
+    }
 
     /// A BOM does not count toward the line cap: a first line of exactly
     /// `MAX_LINE_LEN` bytes after the BOM is accepted, one byte more is not,
