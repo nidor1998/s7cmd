@@ -347,7 +347,11 @@ spaces work as expected. On Windows a backslash is always an ordinary
 character, so native paths such as `C:\data\report.csv` and
 `\\server\share\f` can be written as they are; nothing is special
 inside single or double quotes there, so a word that must contain one
-kind of quote is written inside the other kind. On other platforms a
+kind of quote is written inside the other kind. Windows scripts
+written for earlier versions, where a backslash was an escape
+character there too, must be updated: `\\`, `\"` and `\ ` are no
+longer escapes and are passed through as written, without an error.
+On other platforms a
 backslash escapes the next character, as in a POSIX shell. Blank lines
 are ignored. Lines whose first
 non-whitespace character is `#` are treated as comments and skipped.
@@ -413,6 +417,11 @@ never exits `0`: it exits `130` unless a line that ran produced a
 higher-ranked code, even when the line running at the time has no
 Ctrl-C handling of its own and completed normally. A Ctrl-C that
 arrives after every line has run does not change the exit code.
+With `--streaming`, lines that have not been read yet cannot be
+counted, so the rule there is about the input: a Ctrl-C that arrives
+after at least one line has been read and before the end of the
+input exits at least `130`, even if every line read so far has
+already run. A Ctrl-C before anything has been read exits `0`.
 
 Lines that can't be parsed or validated (quoting errors, unknown
 subcommands, missing or invalid arguments, empty commands) count as
@@ -627,6 +636,21 @@ library. For details on flags, semantics, and exit codes, refer to:
 
 Each of these projects (except `batch-run`) also ships its own
 standalone binary, which can be used independently of s7cmd.
+
+**`mv` self-move check.** `mv` copies and then deletes the source, so
+it refuses to move an object onto itself. When the arguments alone
+cannot show that source and target are different objects — the same
+bucket and key on two endpoint settings that are not written the same
+way, or the same key with an access point ARN or alias on either side
+— `mv` first sends a `HeadObject` request for the target key and for
+the source key, and refuses the move if both report the same ETag,
+size, last-modified time and version id. In these cases the target
+credentials therefore need read access as well as write access:
+`s3:GetObject` on the target key, and `s3:ListBucket` on its bucket so
+that a missing key is reported as absent (404) and not as forbidden
+(403). If the target cannot be inspected, `mv` exits `1` without
+copying or deleting anything; use `cp`, then `rm` the source once the
+copy is confirmed. Other moves send no extra request.
 
 **Exit code on interruption (v1.8.0+).** Every subcommand that catches
 Ctrl-C (SIGINT) for graceful shutdown — `sync`, `ls`, `clean`, `cp`,

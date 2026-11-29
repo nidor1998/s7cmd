@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**Upgrade notes:**
+
+- `batch-run` on Windows: a backslash in a script line is now an ordinary character, so native paths such as
+  `C:\data\report.csv` can be written as they are (see *Fixed*). **Breaking** for Windows scripts that used POSIX
+  escapes: `\\`, `\"` and `\ ` are no longer escapes and are passed through as written, with no error. Write a
+  path with single backslashes, put a word that contains spaces in quotes, and put a word that contains one kind of
+  quote inside the other kind (`--tagging 'a="x"'`). Other platforms are unchanged.
+- `mv` between two S3 locations with the same key, when the same bucket is given with two endpoint settings that are
+  not written the same way or when either side is an access point ARN or alias, now sends a `HeadObject` request for
+  the target and the source before copying. The target credentials need `s3:GetObject` on the target key and
+  `s3:ListBucket` on its bucket; without them `mv` exits 1 with "cannot verify that the mv source and target are
+  different objects" and copies nothing. Use `cp`, then `rm`.
+- `batch-run` stopped by Ctrl-C with lines left unrun now exits 130 instead of 0. With `--streaming` this also applies
+  when Ctrl-C arrives after at least one line has been read and before the end of the input.
+
+### Fixed
+
+#### mv
+
+- `mv` no longer copies an object onto itself and then deletes it when source and target name the same object through
+  two spellings of one endpoint or through an access point.
+
+#### batch-run
+
+- An interrupted run no longer exits 0 when lines were left unrun.
+- On Windows, native paths in a script no longer lose their backslashes.
+
 ## [1.10.0] - 2026-11-28
 
 Adds the `MD5`, `SHA512`, `XXHASH128`, `XXHASH3` and `XXHASH64` additional checksum algorithms and brings in the bug

@@ -71,6 +71,8 @@ fn mv_onto_same_object_through_two_endpoint_spellings_is_rejected() {
 
 /// When the target cannot be inspected, the move is refused rather than
 /// allowed: an unverified delete is the hazard the guard exists for.
+/// A 403 is what write-only target credentials get, for a missing key
+/// too, so the refusal says which permissions the check needs.
 #[test]
 fn mv_is_refused_when_the_target_cannot_be_inspected() {
     let server = MockS3Server::start(vec![MockResponse::new(403, Vec::new())]);
@@ -81,6 +83,10 @@ fn mv_is_refused_when_the_target_cannot_be_inspected() {
     assert!(
         stderr.contains("cannot verify"),
         "expected the could-not-verify refusal; got: {stderr}"
+    );
+    assert!(
+        stderr.contains("s3:GetObject") && stderr.contains("s3:ListBucket"),
+        "a 403 must name the permissions the check needs; got: {stderr}"
     );
     let requests = server.requests();
     assert_eq!(requests.len(), 1, "only the target HEAD: {requests:?}");

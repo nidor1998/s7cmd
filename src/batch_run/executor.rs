@@ -336,6 +336,10 @@ pub(crate) fn worse_of(a: i32, b: i32) -> i32 {
 /// So: interrupted with at least one line left unrun → at least 130. A
 /// worse code from a line that ran still wins through `worse_of`, and a
 /// Ctrl-C that arrived after every line had run changes nothing.
+///
+/// In streaming mode this covers the lines already queued. Lines the
+/// reader had not read yet when Ctrl-C stopped it are not counted here;
+/// `batch_run::with_reader_interrupt` handles that case.
 fn with_interrupt(worst: i32, interrupt: &Interrupt, summary: &Summary) -> i32 {
     if summary.skipped > 0 && interrupt.load(Ordering::SeqCst) {
         worse_of(worst, 130)

@@ -100,10 +100,14 @@ fn batch_run_streaming_sigint_then_eof_exits_0() {
 }
 
 /// The same streaming path with real work queued: lines are written before
-/// the signal, stdin is closed after it, and the run still exits cleanly.
+/// the signal and stdin is still open when it arrives, so Ctrl-C stops the
+/// run before the end of its input. That exits 130 whether or not the
+/// three lines had already run: lines still queued are skipped, and when
+/// all of them had run the script was still cut short — more lines could
+/// have followed. Either way the result does not depend on timing.
 /// Every line is a `--dry-run` so no S3 endpoint is contacted.
 #[test]
-fn batch_run_streaming_sigint_with_queued_lines_exits_cleanly() {
+fn batch_run_streaming_sigint_with_lines_read_exits_130() {
     let mut child = s7cmd()
         .args(["batch-run", "--streaming", "--disable-color-tracing", "-"])
         .stdin(Stdio::piped())
@@ -131,8 +135,8 @@ fn batch_run_streaming_sigint_with_queued_lines_exits_cleanly() {
     });
     assert_eq!(
         status.code(),
-        Some(0),
-        "dry-run lines all succeed, so an interrupt after them exits 0; got {status:?}"
+        Some(130),
+        "Ctrl-C before the end of the input must not exit 0; got {status:?}"
     );
 }
 

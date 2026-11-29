@@ -182,7 +182,11 @@ fn is_same_endpoint(source: Option<&str>, target: Option<&str>) -> bool {
 /// - Target present and different in any of those: distinct. Proceed.
 /// - Target or source cannot be inspected: refuse. Deleting the source
 ///   without knowing it is not the copy just written is the data-loss case
-///   this guard exists for.
+///   this guard exists for. This includes a target whose credentials may
+///   write but not read: S3 answers 403, not 404, for a missing key when
+///   the caller lacks `s3:ListBucket`, so "forbidden" cannot be read as
+///   "absent" — the same answer comes back when the key exists and is the
+///   source. The refusal names the permissions needed.
 ///
 /// Two genuinely distinct objects with identical content written within the
 /// same second are refused too; that is the safe direction.
@@ -208,9 +212,16 @@ pub(super) async fn ensure_distinct_objects(
         Ok(head) => head,
         Err(e) if is_head_object_not_found(&e) => return Ok(()),
         Err(e) => {
+            let hint = if is_head_object_forbidden(&e) {
+                " The target credentials are not allowed to read the target key: \
+                 this check needs s3:GetObject on it, and s3:ListBucket on its \
+                 bucket for a missing key to be reported as absent."
+            } else {
+                ""
+            };
             return Err(anyhow!(
                 "cannot verify that the mv source and target are different objects \
-                 (inspecting the target failed: {e:#}); nothing was copied or deleted. \
+                 (inspecting the target failed: {e:#}); nothing was copied or deleted.{hint} \
                  Use cp, then rm the source once the copy is confirmed"
             ));
         }
@@ -265,6 +276,13 @@ fn is_head_object_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<SdkError<HeadObjectError>>()
         .and_then(|sdk| sdk.as_service_error())
         .is_some_and(|service| service.is_not_found())
+}
+
+/// True when a `head_object` failure is an access refusal (HTTP 403).
+fn is_head_object_forbidden(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<SdkError<HeadObjectError>>()
+        .and_then(|sdk| sdk.raw_response())
+        .is_some_and(|response| response.status().as_u16() == 403)
 }
 
 async fn apply_mv_decision_tree(config: Config, phase: CopyPhase) -> Result<ExitStatus> {

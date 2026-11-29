@@ -546,7 +546,7 @@ async fn run_streaming(args: BatchRunArgs) -> i32 {
     // `/dev/stdin`, a process substitution. Those are read on their own
     // thread (`ThreadReader`); a regular file through `tokio::fs`.
     let mut opts = opts;
-    let reader_handle: tokio::task::JoinHandle<Result<()>> = if args.script == "-" {
+    let reader_handle: tokio::task::JoinHandle<Result<ReaderEnd>> = if args.script == "-" {
         opts.close_on_stop = true;
         let reader = tokio::io::BufReader::new(ThreadReader::spawn(std::io::stdin()));
         tokio::spawn(
@@ -584,6 +584,7 @@ async fn run_streaming(args: BatchRunArgs) -> i32 {
     // Drive the executor concurrently with the reader. The executor
     // pulls from `rx`; when the reader drops `tx` the channel closes,
     // which the executor uses as the "no more lines" signal.
+    let interrupt_flag = Arc::clone(&interrupt);
     let (code, summary) = if workers == 1 {
         executor::run_sequential_streaming(rx, opts, dispatch, interrupt).await
     } else {
@@ -599,13 +600,14 @@ async fn run_streaming(args: BatchRunArgs) -> i32 {
     // behind it runs on a `ThreadReader` thread, which does not hold up
     // the process exit.
     //
-    // The exit code comes from the lines that ran. A Ctrl-C that only
-    // stopped the reader (no line was running or skipped) leaves it at
-    // that — an idle interrupted run exits 0, as pinned by
-    // `tests/cli_sigint.rs`. A line cut short by Ctrl-C reports 130
-    // itself and so does reach the exit code.
+    // The exit code comes from the lines that ran, plus the interrupt:
+    // the executor folds in 130 when Ctrl-C left queued lines unrun, and
+    // `with_reader_interrupt` does the same when Ctrl-C stopped the reader
+    // before the end of the script. Only a Ctrl-C on a run that had read
+    // nothing yet leaves the code alone — an idle interrupted run exits
+    // 0, as pinned by `tests/cli_sigint.rs`.
     let final_code = match reader_handle.await {
-        Ok(Ok(())) => code,
+        Ok(Ok(end)) => with_reader_interrupt(code, interrupt_flag.load(Ordering::SeqCst), end),
         // `--max-errors` ended the run. Decided by position, not timing:
         // the reader reads ahead of the executor, so every line that ran —
         // including the ones that reached the threshold — comes before the
@@ -670,16 +672,51 @@ fn format_summary(summary: &summary::Summary, json_tracing: bool) -> String {
     }
 }
 
+/// How [`streaming_reader`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderEnd {
+    /// The script was read to its end.
+    Eof,
+    /// Reading stopped before the end of the script (Ctrl-C, or the
+    /// executor closed the channel after an early stop). `lines_read`
+    /// counts every line read up to then, blank and comment lines too.
+    CutShort { lines_read: usize },
+}
+
+/// Fold "Ctrl-C stopped the reader before the end of the script" into the
+/// exit code.
+///
+/// The executor's own interrupt handling (`executor::with_interrupt`) only
+/// sees lines that reached the channel. Ctrl-C also stops the reader at
+/// once, so with a producer slower than execution
+/// (`producer | s7cmd batch-run --streaming -`) the queue can be empty at
+/// that moment: no line is counted as skipped, and a running line without
+/// Ctrl-C handling of its own still completes with 0. The rest of the
+/// script was never read, let alone run, so the run must not exit 0.
+///
+/// The exception is a run that had read nothing at all yet: an idle
+/// interrupted run exits 0, as pinned by `tests/cli_sigint.rs`.
+fn with_reader_interrupt(code: i32, interrupted: bool, end: ReaderEnd) -> i32 {
+    match end {
+        ReaderEnd::CutShort { lines_read } if interrupted && lines_read > 0 => {
+            executor::worse_of(code, 130)
+        }
+        _ => code,
+    }
+}
+
 /// Async reader loop for streaming mode. Reads the script line by line,
 /// tokenizes / parses / validates each line, and pushes a `PreparedLine`
 /// onto the channel. Per-line tokenize / clap-parse / empty / validate
 /// failures are pushed as `PreparedLineKind::Invalid` so the executor
 /// can count them toward `--max-errors` like any other failure — they
 /// do NOT short-circuit the reader. Returns:
-///   - `Ok(())` on EOF, on Ctrl-C (`interrupt` notified), or when the
-///     executor has closed the channel after stopping early (stdin
-///     scripts, see `ExecutorOptions::close_on_stop`). Lines past that
-///     point are never read, so they are never reported.
+///   - `Ok(ReaderEnd::Eof)` on EOF.
+///   - `Ok(ReaderEnd::CutShort { .. })` on Ctrl-C (`interrupt` notified),
+///     or when the executor has closed the channel after stopping early
+///     (stdin scripts, see `ExecutorOptions::close_on_stop`). Lines past
+///     that point are never read, so they are never reported — which is
+///     why the caller has to be told the script was not read to its end.
 ///   - `Err(_)` only on a true read I/O error (file unreadable, line
 ///     cap exceeded, non-UTF-8) hit before the channel was closed. The
 ///     caller prints it and bumps the exit code to 1.
@@ -688,7 +725,7 @@ async fn streaming_reader<R>(
     tx: tokio::sync::mpsc::UnboundedSender<PreparedLine>,
     interrupt: Arc<tokio::sync::Notify>,
     source: String,
-) -> Result<()>
+) -> Result<ReaderEnd>
 where
     R: tokio::io::AsyncBufRead + Unpin,
 {
@@ -697,15 +734,15 @@ where
     loop {
         tokio::select! {
             biased;
-            _ = interrupt.notified() => return Ok(()),
+            _ = interrupt.notified() => return Ok(ReaderEnd::CutShort { lines_read: line_no }),
             // The executor stopped (`--max-errors` or Ctrl-C) and closed
             // the channel: nothing more will run, so stop reading.
-            _ = tx.closed() => return Ok(()),
+            _ = tx.closed() => return Ok(ReaderEnd::CutShort { lines_read: line_no }),
             result = read_script_line_async(&mut reader, line_no + 1) => {
                 line_no += 1;
                 let text = match result {
                     Ok(Some(t)) => t,
-                    Ok(None) => return Ok(()), // EOF
+                    Ok(None) => return Ok(ReaderEnd::Eof),
                     // The executor had already stopped and closed the
                     // channel when this read failed: the line was past the
                     // stop point and was never going to run. Show it, but
@@ -715,7 +752,7 @@ where
                             "{source} read error at line {line_no}: {e} \
                              (after the run stopped; not counted)"
                         );
-                        return Ok(());
+                        return Ok(ReaderEnd::CutShort { lines_read: line_no });
                     }
                     Err(e) => {
                         return Err(anyhow::anyhow!(
@@ -744,7 +781,7 @@ where
 
                 if tx.send(prepared).is_err() {
                     // Channel closed; executor finished early.
-                    return Ok(());
+                    return Ok(ReaderEnd::CutShort { lines_read: line_no });
                 }
             }
         }
@@ -1448,7 +1485,10 @@ mod tests {
                 .expect("batch-run hung on a stalled input after --max-errors stop");
         assert_eq!(code, 1);
         assert_eq!(summary.failed, 1);
-        assert!(matches!(reader_result, Ok(Ok(()))), "{reader_result:?}");
+        assert!(
+            matches!(reader_result, Ok(Ok(ReaderEnd::CutShort { .. }))),
+            "{reader_result:?}"
+        );
         drop(writer);
     }
 
@@ -1508,7 +1548,7 @@ mod tests {
             } else {
                 executor::run_parallel_streaming(rx, opts, dispatch, interrupt).await
             };
-            assert!(matches!(reader_handle.await, Ok(Ok(()))));
+            assert!(matches!(reader_handle.await, Ok(Ok(ReaderEnd::Eof))));
             assert_eq!(
                 summary.failed + summary.skipped,
                 50,
@@ -1543,7 +1583,69 @@ mod tests {
         )
         .await
         .expect("reader ignored the interrupt");
-        assert!(r.is_ok());
+        assert_eq!(r.unwrap(), ReaderEnd::CutShort { lines_read: 0 });
+    }
+
+    /// The reader reports how far it got, so the caller can tell a Ctrl-C
+    /// that cut the script short from one on an input that never started.
+    #[tokio::test]
+    async fn streaming_reader_reports_lines_read_before_interrupt() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, read_half) = tokio::io::duplex(1024);
+        writer.write_all(b"head-bucket s3://b1\n").await.unwrap();
+        let reader = tokio::io::BufReader::new(read_half);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PreparedLine>();
+        let interrupt_notify = Arc::new(tokio::sync::Notify::new());
+        let handle = tokio::spawn(streaming_reader(
+            reader,
+            tx,
+            Arc::clone(&interrupt_notify),
+            "stdin".to_string(),
+        ));
+        // The line has been read once it arrives; the input then stalls
+        // (writer kept open) and Ctrl-C wakes the parked reader.
+        assert!(rx.recv().await.is_some());
+        interrupt_notify.notify_one();
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("reader ignored the interrupt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(end, ReaderEnd::CutShort { lines_read: 1 });
+        drop(writer);
+    }
+
+    /// An input that ends is `Eof`, not cut short.
+    #[tokio::test]
+    async fn streaming_reader_reports_eof() {
+        let reader = tokio::io::BufReader::new(&b"head-bucket s3://b1\n"[..]);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<PreparedLine>();
+        let end = streaming_reader(
+            reader,
+            tx,
+            Arc::new(tokio::sync::Notify::new()),
+            "test".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(end, ReaderEnd::Eof);
+    }
+
+    /// Ctrl-C that stopped the reader before the end of the script must
+    /// not leave the exit code at 0, even when no queued line was skipped;
+    /// an idle interrupt, a normal EOF and a non-interrupt stop do.
+    #[test]
+    fn with_reader_interrupt_folds_130_only_for_a_cut_short_script() {
+        let cut = ReaderEnd::CutShort { lines_read: 3 };
+        let idle = ReaderEnd::CutShort { lines_read: 0 };
+        assert_eq!(with_reader_interrupt(0, true, cut), 130);
+        // A worse code from a line that ran still wins.
+        assert_eq!(with_reader_interrupt(1, true, cut), 1);
+        assert_eq!(with_reader_interrupt(0, true, idle), 0);
+        assert_eq!(with_reader_interrupt(0, true, ReaderEnd::Eof), 0);
+        // Cut short by a `--max-errors` stop, no Ctrl-C.
+        assert_eq!(with_reader_interrupt(2, false, cut), 2);
+        assert_eq!(with_reader_interrupt(0, false, cut), 0);
     }
 
     /// `streaming_reader` is generic over `AsyncBufRead`; in production
