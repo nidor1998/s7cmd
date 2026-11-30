@@ -121,6 +121,19 @@ fn redact_tokens(tokens: &[String]) -> Option<String> {
         // `--flag value` form: keep the flag, mask the following token.
         if tok.starts_with('-') && is_secret_flag(tok) {
             out.push(Cow::Borrowed(tok));
+            // The next token is another secret flag in the `--flag value`
+            // form: this flag has no value, and the next one's value still
+            // has to be masked. Leave it for the next iteration instead of
+            // masking it as this flag's value, which would let the value
+            // after it through.
+            if let Some(next) = tokens.get(i + 1)
+                && next.starts_with('-')
+                && !next.contains('=')
+                && is_secret_flag(next)
+            {
+                i += 1;
+                continue;
+            }
             if i + 1 < tokens.len() {
                 out.push(Cow::Borrowed(REDACTED));
                 masked = true;
@@ -506,5 +519,29 @@ mod tests {
         let out = redact_secrets(raw);
         assert!(matches!(out, Cow::Borrowed(_)));
         assert_eq!(out, raw);
+    }
+
+    // ---- a secret flag directly after a secret flag that has no value ----
+
+    #[test]
+    fn masks_value_of_secret_flag_that_follows_a_valueless_secret_flag() {
+        // clap rejects this line (the first flag has no value), so it is
+        // logged as invalid: the second flag's value must not be in it.
+        let out = redact_secrets(
+            "cp --target-secret-access-key --target-session-token SESSIONSECRET /f s3://b/k",
+        );
+        assert!(!out.contains("SESSIONSECRET"), "secret leaked: {out}");
+        assert_eq!(
+            out,
+            "cp --target-secret-access-key --target-session-token **** /f s3://b/k"
+        );
+    }
+
+    #[test]
+    fn masks_last_value_in_a_run_of_valueless_secret_flags() {
+        let out = redact_secrets(
+            "cp --target-access-key --target-secret-access-key --target-session-token TOKRUN",
+        );
+        assert!(!out.contains("TOKRUN"), "secret leaked: {out}");
     }
 }
