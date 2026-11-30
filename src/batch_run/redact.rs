@@ -109,10 +109,47 @@ pub(crate) fn redact_secrets(raw: &str) -> Cow<'_, str> {
     }
 }
 
+/// Mask in `reason` every value that [`redact_secrets`] masks in `raw`.
+///
+/// `reason` is the error text logged next to `raw` on an `invalid` entry,
+/// and it can quote the line: clap names the argument it rejects
+/// (`unexpected argument '<token>' found`, `invalid value '<value>' for
+/// ...`). A token that is masked in `raw` must not be readable there.
+/// Returns [`Cow::Borrowed`] when the line has nothing to mask or `reason`
+/// quotes none of it. A line that cannot be tokenized is left alone: its
+/// reason is the tokenizer's own message, which quotes nothing.
+pub(crate) fn redact_reason<'a>(reason: &'a str, raw: &str) -> Cow<'a, str> {
+    if !may_contain_secret_flag(raw) {
+        return Cow::Borrowed(reason);
+    }
+    let Some(tokens) = super::parser::split_words(raw) else {
+        return Cow::Borrowed(reason);
+    };
+    let mut values = Vec::new();
+    redact_tokens_collecting(&tokens, &mut values);
+    let mut out = Cow::Borrowed(reason);
+    for value in values {
+        if !value.is_empty() && out.contains(value) {
+            out = Cow::Owned(out.replace(value, REDACTED));
+        }
+    }
+    out
+}
+
+/// True when `tok` reads as a secret flag written without `=value`.
+fn is_space_form_secret_flag(tok: &str) -> bool {
+    tok.starts_with('-') && !tok.contains('=') && is_secret_flag(tok)
+}
+
 /// Mask secret-flag values in a shlex token vector. Returns `Some(rejoined)`
 /// when at least one value was masked, `None` when no token was a secret
 /// flag (so the caller can keep the original line verbatim).
 fn redact_tokens(tokens: &[String]) -> Option<String> {
+    redact_tokens_collecting(tokens, &mut Vec::new())
+}
+
+/// [`redact_tokens`], also appending every value it masks to `values`.
+fn redact_tokens_collecting<'a>(tokens: &'a [String], values: &mut Vec<&'a str>) -> Option<String> {
     let mut out: Vec<Cow<str>> = Vec::with_capacity(tokens.len());
     let mut masked = false;
     let mut i = 0;
@@ -124,6 +161,7 @@ fn redact_tokens(tokens: &[String]) -> Option<String> {
             && is_secret_flag(&tok[..eq])
         {
             out.push(Cow::Owned(format!("{}={REDACTED}", &tok[..eq])));
+            values.push(&tok[eq + 1..]);
             masked = true;
             i += 1;
             continue;
@@ -131,28 +169,27 @@ fn redact_tokens(tokens: &[String]) -> Option<String> {
         // `--flag value` form: keep the flag, mask the following token.
         if tok.starts_with('-') && is_secret_flag(tok) {
             out.push(Cow::Borrowed(tok));
-            // The next token is another secret flag in the `--flag value`
-            // form: this flag has no value, and the next one's value still
-            // has to be masked. Leave it for the next iteration instead of
-            // masking it as this flag's value, which would let the value
-            // after it through.
-            if let Some(next) = tokens.get(i + 1)
-                && next.starts_with('-')
-                && !next.contains('=')
-                && is_secret_flag(next)
-            {
-                i += 1;
-                continue;
-            }
-            if i + 1 < tokens.len() {
+            // Mask the token after the flag as its value. If that token
+            // itself reads as a secret flag in the `--flag value` form, it
+            // is ambiguous: it may be this flag's value
+            // (`"--target-session-token-VALUE"`, quotes gone after
+            // tokenization) or a second flag whose own value follows
+            // (`--target-secret-access-key --target-session-token VALUE`).
+            // Both readings are covered by masking it and the token after
+            // it as well, and so on for a longer run.
+            let mut next = i + 1;
+            while let Some(value) = tokens.get(next) {
                 out.push(Cow::Borrowed(REDACTED));
+                values.push(value);
                 masked = true;
-                i += 2;
-                continue;
+                next += 1;
+                if !is_space_form_secret_flag(value) {
+                    break;
+                }
             }
-            // Secret flag with no following value (malformed line) — nothing
-            // to mask for it.
-            i += 1;
+            // A secret flag that ends the line has no value: nothing was
+            // masked for it and `next` is just past the flag.
+            i = next;
             continue;
         }
         out.push(Cow::Borrowed(tok));
@@ -541,10 +578,30 @@ mod tests {
             "cp --target-secret-access-key --target-session-token SESSIONSECRET /f s3://b/k",
         );
         assert!(!out.contains("SESSIONSECRET"), "secret leaked: {out}");
-        assert_eq!(
-            out,
-            "cp --target-secret-access-key --target-session-token **** /f s3://b/k"
+        // The second flag is masked too: it may be the first flag's value.
+        assert_eq!(out, "cp --target-secret-access-key **** **** /f s3://b/k");
+    }
+
+    #[test]
+    fn masks_value_that_looks_like_a_secret_flag() {
+        // The token after the flag is its value, whatever it looks like.
+        // Tokenization has removed the quotes, so it cannot be told apart
+        // from a second secret flag.
+        let out = redact_secrets(
+            r#"head-bucket --target-secret-access-key "--target-session-token-PRIVATEVALUE" --bogus-unknown-flag s3://b"#,
         );
+        assert!(!out.contains("PRIVATEVALUE"), "secret leaked: {out}");
+        assert!(out.starts_with("head-bucket --target-secret-access-key ****"));
+        assert!(out.ends_with("s3://b"), "got: {out}");
+    }
+
+    #[test]
+    fn masks_value_after_a_run_of_four_valueless_secret_flags() {
+        let out = redact_secrets(
+            "cp --target-access-key --target-secret-access-key --target-session-token --source-sse-c-key KEYRUN /f",
+        );
+        assert!(!out.contains("KEYRUN"), "secret leaked: {out}");
+        assert_eq!(out, "cp --target-access-key **** **** **** **** /f");
     }
 
     #[test]
@@ -593,5 +650,38 @@ mod tests {
         let out = redact_secrets(r"cp /f s3://b/k --target-secret-access\-key SECRETANY");
         assert!(!out.contains("SECRETANY"), "secret leaked: {out}");
         assert!(out.contains("****"), "got: {out}");
+    }
+
+    // ---- redact_reason ----
+
+    #[test]
+    fn reason_masks_a_token_that_raw_masks() {
+        // clap names the token it rejects; when that token is masked in
+        // `raw` it must not be readable in `reason` either.
+        let raw = r#"head-bucket --target-secret-access-key "--target-session-token-PRIVATEVALUE" s3://b"#;
+        let reason = "unexpected argument '--target-session-token-PRIVATEVALUE' found";
+        let out = redact_reason(reason, raw);
+        assert!(!out.contains("PRIVATEVALUE"), "secret leaked: {out}");
+        assert_eq!(out, "unexpected argument '****' found");
+    }
+
+    #[test]
+    fn reason_masks_an_equals_form_value() {
+        let raw = "cp /f s3://b/k --source-sse-c-key=BADKEYVALUE";
+        let out = redact_reason("invalid value 'BADKEYVALUE' for '--source-sse-c-key'", raw);
+        assert_eq!(out, "invalid value '****' for '--source-sse-c-key'");
+    }
+
+    #[test]
+    fn reason_is_borrowed_unchanged_when_nothing_is_masked() {
+        for raw in [
+            "cp /f s3://b/k --bogus",
+            "cp /f s3://b/k --target-secret-access-key SECRET --bogus",
+        ] {
+            let reason = "unexpected argument '--bogus' found";
+            let out = redact_reason(reason, raw);
+            assert!(matches!(out, Cow::Borrowed(_)), "raw: {raw}");
+            assert_eq!(out, reason);
+        }
     }
 }

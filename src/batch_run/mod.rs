@@ -164,7 +164,8 @@ fn check_format_lines<R: BufRead>(mut reader: R, source: &str) -> bool {
                     line = line_no,
                     event = "invalid",
                     invalid_kind = "parse",
-                    reason = clap_error_summary(&s),
+                    reason =
+                        redact::redact_reason(clap_error_summary(&s), line.trim_end()).as_ref(),
                     raw = redact::redact_secrets(line.trim_end()).as_ref(),
                     "line invalid",
                 );
@@ -194,7 +195,7 @@ fn check_format_lines<R: BufRead>(mut reader: R, source: &str) -> bool {
                 line = line_no,
                 event = "invalid",
                 invalid_kind = "validate",
-                reason = flatten(&e.to_string()),
+                reason = redact::redact_reason(&flatten(&e.to_string()), line.trim_end()).as_ref(),
                 raw = redact::redact_secrets(line.trim_end()).as_ref(),
                 "line invalid",
             );

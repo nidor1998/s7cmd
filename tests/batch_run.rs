@@ -1355,6 +1355,7 @@ fn batch_run_masks_inline_secret_in_invalid_line_log() {
 ///   backslash stays in the flag, which clap then rejects by itself.
 /// - `access-'key'`: a quoted fragment inside the flag name.
 /// - a secret flag directly after a secret flag that has no value.
+/// - a quoted value that itself reads as a secret flag.
 /// - a value inside a quote that never closes (a tokenize error).
 #[test]
 fn batch_run_masks_inline_secret_after_unusual_flag_spellings() {
@@ -1378,6 +1379,12 @@ fn batch_run_masks_inline_secret_after_unusual_flag_spellings() {
             "secret flag after a valueless secret flag",
             format!(
                 "head-bucket --target-access-key --target-secret-access-key {secret} --bogus-unknown-flag s3://b"
+            ),
+        ),
+        (
+            "value that looks like a secret flag",
+            format!(
+                r#"head-bucket --target-secret-access-key "--target-session-token-{secret}" --bogus-unknown-flag s3://b"#
             ),
         ),
         (

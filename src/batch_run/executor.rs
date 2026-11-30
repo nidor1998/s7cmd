@@ -1,7 +1,7 @@
 //! Sequential and parallel execution loops.
 
 use crate::batch_run::progress::Progress;
-use crate::batch_run::redact::redact_secrets;
+use crate::batch_run::redact::{redact_reason, redact_secrets};
 use crate::batch_run::summary::Summary;
 use crate::cli::Cmd;
 
@@ -154,7 +154,7 @@ async fn execute_line(line: PreparedLine, dispatch: &DispatchFn) -> (usize, i32)
                 line = line_no,
                 event = "invalid",
                 invalid_kind = kind.as_str(),
-                reason = reason,
+                reason = redact_reason(&reason, raw).as_ref(),
                 exit_code = EXIT_CODE_INVALID_LINE,
                 command = command_token(raw),
                 raw = redact_secrets(raw).as_ref(),
