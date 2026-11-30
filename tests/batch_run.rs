@@ -1346,6 +1346,52 @@ fn batch_run_masks_inline_secret_in_invalid_line_log() {
     );
 }
 
+/// The same check on the actual `invalid` log entry for the spellings a
+/// plain substring match on the flag name misses. `--bogus-unknown-flag`
+/// makes every line invalid on every platform, so each is logged at error
+/// level whichever way the platform tokenizes it:
+///
+/// - `access\-key`: an escaped `-` under POSIX rules; on Windows the
+///   backslash stays in the flag, which clap then rejects by itself.
+/// - `access-'key'`: a quoted fragment inside the flag name.
+/// - a secret flag directly after a secret flag that has no value.
+/// - a value inside a quote that never closes (a tokenize error).
+#[test]
+fn batch_run_masks_inline_secret_after_unusual_flag_spellings() {
+    let secret = "wJalrXUtnFEMIsupersecretVALUE0002";
+    for line in [
+        format!(r"head-bucket --target-secret-access\-key {secret} --bogus-unknown-flag s3://b"),
+        format!("head-bucket --target-secret-access-'key' {secret} --bogus-unknown-flag s3://b"),
+        format!(
+            "head-bucket --target-access-key --target-secret-access-key {secret} --bogus-unknown-flag s3://b"
+        ),
+        format!(
+            r#"head-bucket --bogus-unknown-flag s3://b --target-secret-access-key "first {secret}"#
+        ),
+    ] {
+        let assert = Command::cargo_bin("s7cmd")
+            .unwrap()
+            .env_remove("RUST_LOG")
+            .args(["batch-run", "--continue-on-error", "-"])
+            .write_stdin(format!("{line}\n"))
+            .assert()
+            .failure();
+        let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+        assert!(
+            !stderr.contains(secret),
+            "secret leaked into invalid-line log for {line:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("****"),
+            "expected redaction placeholder for {line:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("head-bucket"),
+            "command context lost for {line:?}: {stderr}"
+        );
+    }
+}
+
 /// `--check-format` path → the invalid line is logged at error level; the
 /// inline secret must be masked there too.
 #[test]
