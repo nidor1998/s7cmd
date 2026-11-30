@@ -648,9 +648,13 @@ size, last-modified time and version id. In these cases the target
 credentials therefore need read access as well as write access:
 `s3:GetObject` on the target key, and `s3:ListBucket` on its bucket so
 that a missing key is reported as absent (404) and not as forbidden
-(403). If the target cannot be inspected, `mv` exits `1` without
-copying or deleting anything; use `cp`, then `rm` the source once the
-copy is confirmed. Other moves send no extra request.
+(403). The target request is sent with the `--target-sse-c` settings
+of the command, so it also fails when an object already at the target
+key cannot be read with them: it is not SSE-C encrypted with the given
+key, or it is SSE-C encrypted and no target key was given. If the
+target cannot be inspected for any of these reasons, `mv` exits `1`
+without copying or deleting anything; use `cp`, then `rm` the source
+once the copy is confirmed. Other moves send no extra request.
 
 **Exit code on interruption (v1.8.0+).** Every subcommand that catches
 Ctrl-C (SIGINT) for graceful shutdown — `sync`, `ls`, `clean`, `cp`,

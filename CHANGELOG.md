@@ -18,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not written the same way or when either side is an access point ARN or alias, now sends a `HeadObject` request for
   the target and the source before copying. The target credentials need `s3:GetObject` on the target key and
   `s3:ListBucket` on its bucket; without them `mv` exits 1 with "cannot verify that the mv source and target are
-  different objects" and copies nothing. Use `cp`, then `rm`.
+  different objects" and copies nothing. The same happens when an object already at the target key cannot be read
+  with the command's `--target-sse-c` settings (it is not SSE-C encrypted with the given key, or it is SSE-C
+  encrypted and no target key was given). Use `cp`, then `rm`.
 - `batch-run` stopped by Ctrl-C with lines left unrun now exits 130 instead of 0. With `--streaming` this also applies
   when Ctrl-C arrives after at least one line has been read and before the end of the input.
 
