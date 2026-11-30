@@ -54,7 +54,8 @@ pub(crate) fn split_words(line: &str) -> Option<Vec<String>> {
 /// Word splitting for Windows scripts: the same as the POSIX rules except
 /// that a backslash is always an ordinary character.
 ///
-/// - Words are separated by spaces and tabs.
+/// - Words are separated by spaces and tabs. A carriage return is an
+///   ordinary character, as it is for `shlex`.
 /// - `'...'` and `"..."` group text, including spaces, into the current
 ///   word. Nothing is special inside either kind of quote, so a word that
 ///   must contain one kind of quote is written inside the other kind.
@@ -79,7 +80,7 @@ pub(crate) fn split_words_literal_backslash(line: &str) -> Option<Vec<String>> {
                     }
                 }
             }
-            ' ' | '\t' | '\n' | '\r' => {
+            ' ' | '\t' | '\n' => {
                 if in_word {
                     words.push(std::mem::take(&mut word));
                     in_word = false;
@@ -326,6 +327,17 @@ mod tests {
         assert_eq!(words("cp a#b 'c #d'"), ["cp", "a#b", "c #d"]);
     }
 
+    /// A carriage return inside a word is an ordinary character, as under
+    /// the POSIX rules. (`tokenize_line` trims the one that ends a CRLF
+    /// line before splitting.)
+    #[test]
+    fn literal_backslash_keeps_embedded_carriage_return() {
+        assert_eq!(
+            words("cp s3://b/a\rb ./out"),
+            ["cp", "s3://b/a\rb", "./out"]
+        );
+    }
+
     /// Lines without a backslash must tokenize exactly as they do under the
     /// POSIX rules, so scripts behave the same on every platform.
     #[test]
@@ -339,6 +351,7 @@ mod tests {
             "rm s3://b/k # comment",
             "rm s3://b/k#notcomment",
             "  rm\ts3://b/k  ",
+            "cp s3://b/a\rb ./out",
             "",
             "# only a comment",
             r#"cp "unterminated"#,

@@ -349,8 +349,12 @@ character, so native paths such as `C:\data\report.csv` and
 inside single or double quotes there, so a word that must contain one
 kind of quote is written inside the other kind. Windows scripts
 written for earlier versions, where a backslash was an escape
-character there too, must be updated: `\\`, `\"` and `\ ` are no
-longer escapes and are passed through as written, without an error.
+character there too, must be updated, because `\\`, `\"` and `\ ` are no
+longer escapes. `\\` is kept as two backslashes. A quote or a space
+after a backslash keeps its usual role: `a\ b` is two words, `a\` and
+`b`, and `"a=\"x\""` is the word `a=\x\`, with no error in either case
+(write `'a="x"'` for a value that contains double quotes). A `\"` that
+leaves a quote unclosed, as in `cp a\"b`, fails with a quoting error.
 On other platforms a
 backslash escapes the next character, as in a POSIX shell. Blank lines
 are ignored. Lines whose first
@@ -675,7 +679,9 @@ default handler. Inside `batch-run`, an interrupted line is bucketed
 `skipped (exit 130)` and the batch exit code follows the severity
 ranking described in the `batch-run` section above. A batch that
 Ctrl-C stopped before all of its lines had run exits at least `130`,
-whichever kind of line was running.
+whichever kind of line was running. The one exception is a
+`--streaming` run that Ctrl-C stopped before it had read any line: it
+exits `0`.
 
 ## Security assumptions
 

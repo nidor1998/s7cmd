@@ -11,9 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `batch-run` on Windows: a backslash in a script line is now an ordinary character, so native paths such as
   `C:\data\report.csv` can be written as they are (see *Fixed*). **Breaking** for Windows scripts that used POSIX
-  escapes: `\\`, `\"` and `\ ` are no longer escapes and are passed through as written, with no error. Write a
-  path with single backslashes, put a word that contains spaces in quotes, and put a word that contains one kind of
-  quote inside the other kind (`--tagging 'a="x"'`). Other platforms are unchanged.
+  escapes: `\\`, `\"` and `\ ` are no longer escapes. `\\` is kept as two backslashes. A quote or a space after a
+  backslash keeps its usual role, so `a\ b` is now two words (`a\` and `b`) and `--tagging "a=\"x\""` now sets the
+  value `a=\x\`, with no error in either case. A `\"` that leaves a quote unclosed, as in `cp a\"b`, fails with a
+  quoting error. Write a path with single backslashes, put a word that contains spaces in quotes, and put a word that
+  contains one kind of quote inside the other kind (`--tagging 'a="x"'`). Other platforms are unchanged.
 - `mv` between two S3 locations with the same key, when the same bucket is given with two endpoint settings that are
   not written the same way or when either side is an access point ARN or alias, now sends a `HeadObject` request for
   the target and the source before copying. The target credentials need `s3:GetObject` on the target key and
@@ -22,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the command's `--target-sse-c` settings (it is not SSE-C encrypted with the given key, or it is SSE-C
   encrypted and no target key was given). Use `cp`, then `rm`.
 - `batch-run` stopped by Ctrl-C with lines left unrun now exits 130 instead of 0. With `--streaming` this also applies
-  when Ctrl-C arrives after at least one line has been read and before the end of the input.
+  when Ctrl-C arrives after at least one line has been read and before the end of the input; a Ctrl-C before
+  any line has been read still exits 0.
 
 ### Fixed
 
@@ -33,7 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### batch-run
 
-- An interrupted run no longer exits 0 when lines were left unrun.
+- An interrupted run no longer exits 0 when lines were left unrun. The exception is a `--streaming` run interrupted
+  before it has read any line, which exits 0.
 - On Windows, native paths in a script no longer lose their backslashes.
 
 ## [1.10.0] - 2026-11-28

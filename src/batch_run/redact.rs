@@ -36,21 +36,48 @@ fn is_secret_flag(flag: &str) -> bool {
     SECRET_FLAG_SUBSTRINGS.iter().any(|s| name.contains(s))
 }
 
+/// Characters that can be written inside a flag name without becoming part
+/// of it: `--target-secret-access-'key'` and, under POSIX rules,
+/// `--target-secret-access\-key` both tokenize to
+/// `--target-secret-access-key`.
+fn is_quoting_char(c: char) -> bool {
+    matches!(c, '\'' | '"' | '\\')
+}
+
+/// Fast-path test for [`redact_secrets`]: false only when no word of `raw`
+/// can tokenize to a secret flag.
+///
+/// A secret-flag substring is looked for in the line as written and, when
+/// the line has any quoting character, in the line with those characters
+/// removed. A flag name contains none of them, so removing them from a word
+/// that tokenizes to a secret flag always leaves the flag name.
+fn may_contain_secret_flag(raw: &str) -> bool {
+    let has_substring = |s: &str| SECRET_FLAG_SUBSTRINGS.iter().any(|f| s.contains(f));
+    if has_substring(raw) {
+        return true;
+    }
+    if !raw.contains(is_quoting_char) {
+        return false;
+    }
+    let bare: String = raw.chars().filter(|c| !is_quoting_char(*c)).collect();
+    has_substring(&bare)
+}
+
 /// Redact secret values from a raw batch-run line before logging.
 ///
 /// Returns [`Cow::Borrowed`] unchanged when the line carries no secret flag
-/// (the overwhelmingly common case — a single cheap substring scan, no
-/// allocation, no tokenization). When a secret *is* present the line is
+/// (the overwhelmingly common case — a cheap substring scan, see
+/// [`may_contain_secret_flag`], and no tokenization). When a secret *is* present the line is
 /// tokenized and every secret flag's value is replaced with `****`, then
 /// space-joined; exact original spacing/quoting is not preserved for those
 /// lines, but the command stays identifiable and no secret survives. A line
 /// that cannot be tokenized (unbalanced quotes) but still contains a secret
-/// flag falls back to a whitespace-level scrub so the secret is masked even
-/// on a malformed line.
+/// flag is cut at the first secret flag's value (see [`redact_whitespace`]),
+/// so the secret is masked even on a malformed line.
 pub(crate) fn redact_secrets(raw: &str) -> Cow<'_, str> {
     // Fast path: no secret-flag substring anywhere → nothing to redact.
     // Skips tokenization for the ~all lines that carry no credential.
-    if !SECRET_FLAG_SUBSTRINGS.iter().any(|s| raw.contains(s)) {
+    if !may_contain_secret_flag(raw) {
         return Cow::Borrowed(raw);
     }
     // Same word splitting as the parser, so the flag/value pairing matches
@@ -111,40 +138,54 @@ fn redact_tokens(tokens: &[String]) -> Option<String> {
     masked.then(|| join_tokens(&out))
 }
 
-/// Whitespace-level fallback used when a line cannot be shlex-tokenized
-/// (unbalanced quotes) but still contains a secret-flag substring. Splits on
-/// ASCII whitespace and masks the value after any secret flag, both
-/// `--flag value` and `--flag=value`. Returns `Some` only when a value was
-/// masked. Quoting is not interpreted — acceptable because this path is only
-/// reached for an already-malformed line whose exact formatting is moot; the
-/// sole goal is that the secret does not survive.
+/// Fallback used when a line cannot be tokenized (unbalanced quotes) but
+/// still contains a secret-flag substring. Finds the first
+/// whitespace-separated word that is a secret flag, in the `--flag value` or
+/// the `--flag=value` form, and replaces everything from its value to the
+/// end of the line with `****`. Returns `Some` only when a value was masked.
+///
+/// - Quote characters and backslashes are ignored when matching the flag,
+///   so `"--target-secret-access-key" SECRET` and
+///   `--target-secret-access-'key' SECRET` are recognised.
+/// - The rest of the line is dropped, not only the next word: with an
+///   unclosed quote the end of the value is unknown
+///   (`--target-secret-access-key "first SECRET`).
+/// - The text before the flag is kept as written, so the log entry still
+///   shows which subcommand the line was.
 fn redact_whitespace(raw: &str) -> Option<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut masked = false;
-    let mut expect_value = false;
-    for word in raw.split_whitespace() {
-        if expect_value {
-            out.push(REDACTED.to_string());
-            masked = true;
-            expect_value = false;
-            continue;
+    let mut offset = 0;
+    loop {
+        let rest = &raw[offset..];
+        let word_start = offset + (rest.len() - rest.trim_start().len());
+        let word_text = &raw[word_start..];
+        if word_text.is_empty() {
+            return None;
         }
-        if word.starts_with('-')
-            && let Some(eq) = word.find('=')
-            && is_secret_flag(&word[..eq])
-        {
-            out.push(format!("{}={REDACTED}", &word[..eq]));
-            masked = true;
-            continue;
+        let word_len = word_text
+            .find(char::is_whitespace)
+            .unwrap_or(word_text.len());
+        let bare: String = word_text[..word_len]
+            .chars()
+            .filter(|c| !is_quoting_char(*c))
+            .collect();
+        if bare.starts_with('-') {
+            let before = &raw[..word_start];
+            match bare.split_once('=') {
+                Some((flag, _)) if is_secret_flag(flag) => {
+                    return Some(format!("{before}{flag}={REDACTED}"));
+                }
+                Some(_) => {}
+                None if is_secret_flag(&bare) => {
+                    // A secret flag with nothing after it has no value to
+                    // mask.
+                    let has_value = !word_text[word_len..].trim().is_empty();
+                    return has_value.then(|| format!("{before}{bare} {REDACTED}"));
+                }
+                None => {}
+            }
         }
-        if word.starts_with('-') && is_secret_flag(word) {
-            out.push(word.to_string());
-            expect_value = true;
-            continue;
-        }
-        out.push(word.to_string());
+        offset = word_start + word_len;
     }
-    masked.then(|| out.join(" "))
 }
 
 /// Re-join redacted tokens into a single space-separated line. The result is
@@ -377,5 +418,93 @@ mod tests {
             out.contains("--target-secret-access-key=****"),
             "got: {out}"
         );
+    }
+
+    // ---- malformed-line fallback: quoted flags and values with spaces ----
+
+    #[test]
+    fn masks_secret_after_quoted_flag_when_line_cannot_be_tokenized() {
+        let out = redact_secrets(r#"cp "--target-secret-access-key" SECRETQF "unterminated"#);
+        assert!(!out.contains("SECRETQF"), "secret leaked: {out}");
+        assert!(out.contains("****"), "got: {out}");
+    }
+
+    #[test]
+    fn masks_quoted_equals_form_when_line_cannot_be_tokenized() {
+        let out = redact_secrets(r#"cp "--target-secret-access-key=SECRETQE" "unterminated"#);
+        assert!(!out.contains("SECRETQE"), "secret leaked: {out}");
+        assert!(out.contains("****"), "got: {out}");
+    }
+
+    #[test]
+    fn masks_whole_value_with_spaces_in_unclosed_quote() {
+        // The value's quote never closes, so where the value ends is
+        // unknown: every word after the flag has to go.
+        let out = redact_secrets(r#"cp --target-secret-access-key "first SECRETSP"#);
+        assert!(!out.contains("first"), "secret leaked: {out}");
+        assert!(!out.contains("SECRETSP"), "secret leaked: {out}");
+    }
+
+    #[test]
+    fn malformed_line_keeps_text_before_flag_and_drops_the_rest() {
+        let out = redact_secrets(
+            r#"cp s3://b/k /tmp/o --source-sse-c-key "a b" --target-session-token TOK "x"#,
+        );
+        assert_eq!(out, "cp s3://b/k /tmp/o --source-sse-c-key ****");
+    }
+
+    #[test]
+    fn malformed_line_with_secret_flag_but_no_value_is_unchanged() {
+        let raw = r#"cp "unterminated --target-secret-access-key"#;
+        assert_eq!(redact_secrets(raw), raw);
+    }
+
+    // ---- flag names written with quotes or escapes inside them ----
+
+    #[test]
+    fn masks_secret_when_flag_name_contains_quoted_fragment() {
+        // `access-'key'` is `access-key` once tokenized, but the raw line
+        // has no contiguous `access-key` for the fast path to find.
+        let out = redact_secrets("cp /f s3://b/k --target-secret-access-'key' SECRETQFRAG");
+        assert!(!out.contains("SECRETQFRAG"), "secret leaked: {out}");
+        assert!(
+            out.contains("--target-secret-access-key ****"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn masks_secret_when_flag_name_contains_quoted_fragment_on_malformed_line() {
+        let out = redact_secrets(r#"cp --target-secret-access-'key' SECRETQFRAGM "unterminated"#);
+        assert!(!out.contains("SECRETQFRAGM"), "secret leaked: {out}");
+        assert!(out.contains("****"), "got: {out}");
+    }
+
+    /// POSIX rules only: `\-` is an escaped `-`. On Windows the backslash
+    /// stays in the word, which is then not a flag clap knows.
+    #[cfg(not(windows))]
+    #[test]
+    fn masks_secret_when_flag_name_contains_escape() {
+        let out = redact_secrets(r"cp /f s3://b/k --target-secret-access\-key SECRETESC");
+        assert!(!out.contains("SECRETESC"), "secret leaked: {out}");
+        assert!(
+            out.contains("--target-secret-access-key ****"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn masks_secret_when_flag_name_contains_escape_on_malformed_line() {
+        let out = redact_secrets(r#"cp --target-secret-access\-key SECRETESCM "unterminated"#);
+        assert!(!out.contains("SECRETESCM"), "secret leaked: {out}");
+        assert!(out.contains("****"), "got: {out}");
+    }
+
+    #[test]
+    fn quoted_line_without_secret_flag_is_borrowed_unchanged() {
+        let raw = r#"cp "my file.txt" 's3://b/my key'"#;
+        let out = redact_secrets(raw);
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out, raw);
     }
 }
