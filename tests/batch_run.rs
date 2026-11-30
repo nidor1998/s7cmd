@@ -1359,14 +1359,32 @@ fn batch_run_masks_inline_secret_in_invalid_line_log() {
 #[test]
 fn batch_run_masks_inline_secret_after_unusual_flag_spellings() {
     let secret = "wJalrXUtnFEMIsupersecretVALUE0002";
-    for line in [
-        format!(r"head-bucket --target-secret-access\-key {secret} --bogus-unknown-flag s3://b"),
-        format!("head-bucket --target-secret-access-'key' {secret} --bogus-unknown-flag s3://b"),
-        format!(
-            "head-bucket --target-access-key --target-secret-access-key {secret} --bogus-unknown-flag s3://b"
+    // The failure messages name the case, not the line: the line holds the
+    // secret, and stderr is printed only to show where it leaked.
+    for (case, line) in [
+        (
+            "escaped flag name",
+            format!(
+                r"head-bucket --target-secret-access\-key {secret} --bogus-unknown-flag s3://b"
+            ),
         ),
-        format!(
-            r#"head-bucket --bogus-unknown-flag s3://b --target-secret-access-key "first {secret}"#
+        (
+            "quoted fragment in flag name",
+            format!(
+                "head-bucket --target-secret-access-'key' {secret} --bogus-unknown-flag s3://b"
+            ),
+        ),
+        (
+            "secret flag after a valueless secret flag",
+            format!(
+                "head-bucket --target-access-key --target-secret-access-key {secret} --bogus-unknown-flag s3://b"
+            ),
+        ),
+        (
+            "value in an unclosed quote",
+            format!(
+                r#"head-bucket --bogus-unknown-flag s3://b --target-secret-access-key "first {secret}"#
+            ),
         ),
     ] {
         let assert = Command::cargo_bin("s7cmd")
@@ -1379,15 +1397,15 @@ fn batch_run_masks_inline_secret_after_unusual_flag_spellings() {
         let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
         assert!(
             !stderr.contains(secret),
-            "secret leaked into invalid-line log for {line:?}: {stderr}"
+            "{case}: secret leaked into invalid-line log: {stderr}"
         );
         assert!(
             stderr.contains("****"),
-            "expected redaction placeholder for {line:?}: {stderr}"
+            "{case}: expected redaction placeholder: {stderr}"
         );
         assert!(
             stderr.contains("head-bucket"),
-            "command context lost for {line:?}: {stderr}"
+            "{case}: command context lost: {stderr}"
         );
     }
 }
