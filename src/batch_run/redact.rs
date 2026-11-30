@@ -31,9 +31,19 @@ const SECRET_FLAG_SUBSTRINGS: [&str; 3] = ["access-key", "session-token", "sse-c
 /// True when `flag` (a token beginning with `-`, minus any trailing
 /// `=value`) names a credential/secret argument whose value must not be
 /// logged.
+///
+/// Quoting characters in `flag` are ignored. A token can keep one — on
+/// Windows a backslash is an ordinary character, so
+/// `--target-secret-access\-key` stays as written — and such a token is not
+/// a flag clap accepts, so the line is logged as invalid. The value after it
+/// is still a credential and is masked like any other.
 fn is_secret_flag(flag: &str) -> bool {
-    let name = flag.trim_start_matches('-');
-    SECRET_FLAG_SUBSTRINGS.iter().any(|s| name.contains(s))
+    let has_substring = |name: &str| SECRET_FLAG_SUBSTRINGS.iter().any(|s| name.contains(s));
+    if !flag.contains(is_quoting_char) {
+        return has_substring(flag);
+    }
+    let bare: String = flag.chars().filter(|c| !is_quoting_char(*c)).collect();
+    has_substring(&bare)
 }
 
 /// Characters that can be written inside a flag name without becoming part
@@ -543,5 +553,45 @@ mod tests {
             "cp --target-access-key --target-secret-access-key --target-session-token TOKRUN",
         );
         assert!(!out.contains("TOKRUN"), "secret leaked: {out}");
+    }
+
+    // ---- a quoting character left inside a tokenized flag name ----
+
+    /// On Windows a backslash is an ordinary character, so this is how
+    /// `--target-secret-access\-key SECRET` tokenizes there. clap rejects
+    /// the flag and the line is logged as invalid: the value after it must
+    /// still be masked.
+    #[test]
+    fn masks_value_after_flag_token_that_kept_a_backslash() {
+        let tokens: Vec<String> = [
+            "cp",
+            "/f",
+            "s3://b/k",
+            r"--target-secret-access\-key",
+            "SECRETTOK",
+        ]
+        .map(String::from)
+        .to_vec();
+        let out = redact_tokens(&tokens).expect("a value must be masked");
+        assert!(!out.contains("SECRETTOK"), "secret leaked: {out}");
+        assert_eq!(out, r"cp /f s3://b/k --target-secret-access\-key ****");
+    }
+
+    #[test]
+    fn masks_equals_value_after_flag_token_that_kept_a_backslash() {
+        let tokens: Vec<String> = ["cp", r"--target-secret-access\-key=SECRETTOKEQ"]
+            .map(String::from)
+            .to_vec();
+        let out = redact_tokens(&tokens).expect("a value must be masked");
+        assert!(!out.contains("SECRETTOKEQ"), "secret leaked: {out}");
+    }
+
+    /// The same through `redact_secrets`, under each platform's own
+    /// tokenization.
+    #[test]
+    fn escaped_flag_name_never_leaks_its_value_on_any_platform() {
+        let out = redact_secrets(r"cp /f s3://b/k --target-secret-access\-key SECRETANY");
+        assert!(!out.contains("SECRETANY"), "secret leaked: {out}");
+        assert!(out.contains("****"), "got: {out}");
     }
 }
