@@ -100,17 +100,48 @@ fn batch_run_streaming_sigint_then_eof_exits_0() {
 }
 
 /// The same streaming path with real work queued: lines are written before
-/// the signal, stdin is closed after it, and the run still exits cleanly.
+/// the signal and stdin is still open when it arrives, so Ctrl-C stops the
+/// run before the end of its input. That exits 130 whether or not the
+/// three lines had already run: lines still queued are skipped, and when
+/// all of them had run the script was still cut short — more lines could
+/// have followed.
+///
+/// The signal is sent only after the child has logged the start of a line
+/// (`-v`, read from its stderr). At that point the SIGINT listener is
+/// installed and at least one line has been read, so the result does not
+/// depend on how long the child took to start: a Ctrl-C before the first
+/// read would exit 0, which is the idle case tested above.
 /// Every line is a `--dry-run` so no S3 endpoint is contacted.
 #[test]
-fn batch_run_streaming_sigint_with_queued_lines_exits_cleanly() {
+fn batch_run_streaming_sigint_with_lines_read_exits_130() {
+    use std::io::BufRead;
+
     let mut child = s7cmd()
-        .args(["batch-run", "--streaming", "--disable-color-tracing", "-"])
+        .args([
+            "batch-run",
+            "-v",
+            "--streaming",
+            "--disable-color-tracing",
+            "-",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn s7cmd");
+
+    // Report the first "line started" event, then keep draining stderr so
+    // the child never blocks on a full pipe.
+    let stderr = child.stderr.take().expect("stderr piped");
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let drain = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("event=\"start\"") {
+                let _ = started_tx.send(());
+            }
+        }
+    });
 
     {
         let stdin = child.stdin.as_mut().expect("stdin piped");
@@ -120,7 +151,10 @@ fn batch_run_streaming_sigint_with_queued_lines_exits_cleanly() {
         stdin.flush().expect("flush");
     }
 
-    std::thread::sleep(STARTUP_DELAY);
+    if started_rx.recv_timeout(WAIT_TIMEOUT).is_err() {
+        let _ = child.kill();
+        panic!("streaming batch-run did not start a line within {WAIT_TIMEOUT:?}");
+    }
     let _ = kill(Pid::from_raw(child.id() as i32), Signal::SIGINT);
     std::thread::sleep(Duration::from_millis(300));
     drop(child.stdin.take());
@@ -129,10 +163,11 @@ fn batch_run_streaming_sigint_with_queued_lines_exits_cleanly() {
         let _ = child.kill();
         panic!("streaming batch-run did not exit within {WAIT_TIMEOUT:?} of SIGINT + EOF");
     });
+    let _ = drain.join();
     assert_eq!(
         status.code(),
-        Some(0),
-        "dry-run lines all succeed, so an interrupt after them exits 0; got {status:?}"
+        Some(130),
+        "Ctrl-C before the end of the input must not exit 0; got {status:?}"
     );
 }
 

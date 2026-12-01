@@ -213,6 +213,19 @@ pub struct CopyPhase {
 /// teardown). Returns enough state for callers (`run_cp`, `run_mv`) to decide
 /// what exit code to produce.
 pub async fn run_copy_phase(config: Config) -> Result<CopyPhase> {
+    run_copy_phase_with(config, false).await
+}
+
+/// [`run_copy_phase`] with `mv`'s second-stage self-move guard.
+///
+/// When `verify_distinct_objects` is set, an S3-to-S3 run first compares the
+/// source and target objects (`mv::ensure_distinct_objects`) and fails
+/// without transferring anything if they must be assumed to be one object.
+/// The check needs the real storages, so `--dry-run` does not perform it.
+pub(super) async fn run_copy_phase_with(
+    config: Config,
+    verify_distinct_objects: bool,
+) -> Result<CopyPhase> {
     let cancellation_token = create_pipeline_cancellation_token();
 
     // Determine transfer direction
@@ -477,16 +490,27 @@ pub async fn run_copy_phase(config: Config) -> Result<CopyPhase> {
             )
             .await;
 
-            let result = s3util_rs::transfer::s3_to_s3::transfer(
-                &config,
-                source,
-                target,
-                &source_key,
-                &target_key,
-                cancellation_token.clone(),
-                stats_sender.clone(),
-            )
-            .await;
+            let distinct = if verify_distinct_objects {
+                mv::ensure_distinct_objects(&config, &source, &target, &source_key, &target_key)
+                    .await
+            } else {
+                Ok(())
+            };
+            let result = match distinct {
+                Ok(()) => {
+                    s3util_rs::transfer::s3_to_s3::transfer(
+                        &config,
+                        source,
+                        target,
+                        &source_key,
+                        &target_key,
+                        cancellation_token.clone(),
+                        stats_sender.clone(),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
             (result, source_for_caller)
         }
         TransferDirection::StdioToS3 => {
