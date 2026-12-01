@@ -1346,6 +1346,77 @@ fn batch_run_masks_inline_secret_in_invalid_line_log() {
     );
 }
 
+/// The same check on the actual `invalid` log entry for the spellings a
+/// plain substring match on the flag name misses. `--bogus-unknown-flag`
+/// makes every line invalid on every platform, so each is logged at error
+/// level whichever way the platform tokenizes it:
+///
+/// - `access\-key`: an escaped `-` under POSIX rules; on Windows the
+///   backslash stays in the flag, which clap then rejects by itself.
+/// - `access-'key'`: a quoted fragment inside the flag name.
+/// - a secret flag directly after a secret flag that has no value.
+/// - a quoted value that itself reads as a secret flag.
+/// - a value inside a quote that never closes (a tokenize error).
+#[test]
+fn batch_run_masks_inline_secret_after_unusual_flag_spellings() {
+    let secret = "wJalrXUtnFEMIsupersecretVALUE0002";
+    // The failure messages name the case, not the line: the line holds the
+    // secret, and stderr is printed only to show where it leaked.
+    for (case, line) in [
+        (
+            "escaped flag name",
+            format!(
+                r"head-bucket --target-secret-access\-key {secret} --bogus-unknown-flag s3://b"
+            ),
+        ),
+        (
+            "quoted fragment in flag name",
+            format!(
+                "head-bucket --target-secret-access-'key' {secret} --bogus-unknown-flag s3://b"
+            ),
+        ),
+        (
+            "secret flag after a valueless secret flag",
+            format!(
+                "head-bucket --target-access-key --target-secret-access-key {secret} --bogus-unknown-flag s3://b"
+            ),
+        ),
+        (
+            "value that looks like a secret flag",
+            format!(
+                r#"head-bucket --target-secret-access-key "--target-session-token-{secret}" --bogus-unknown-flag s3://b"#
+            ),
+        ),
+        (
+            "value in an unclosed quote",
+            format!(
+                r#"head-bucket --bogus-unknown-flag s3://b --target-secret-access-key "first {secret}"#
+            ),
+        ),
+    ] {
+        let assert = Command::cargo_bin("s7cmd")
+            .unwrap()
+            .env_remove("RUST_LOG")
+            .args(["batch-run", "--continue-on-error", "-"])
+            .write_stdin(format!("{line}\n"))
+            .assert()
+            .failure();
+        let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+        assert!(
+            !stderr.contains(secret),
+            "{case}: secret leaked into invalid-line log: {stderr}"
+        );
+        assert!(
+            stderr.contains("****"),
+            "{case}: expected redaction placeholder: {stderr}"
+        );
+        assert!(
+            stderr.contains("head-bucket"),
+            "{case}: command context lost: {stderr}"
+        );
+    }
+}
+
 /// `--check-format` path → the invalid line is logged at error level; the
 /// inline secret must be masked there too.
 #[test]
