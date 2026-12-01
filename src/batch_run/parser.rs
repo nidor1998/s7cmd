@@ -598,4 +598,25 @@ mod tests {
         let err = read_line_capped(&mut r).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn read_line_capped_rejects_invalid_utf8_in_a_final_line_without_newline() {
+        let mut r = io::Cursor::new(&[b'l', b's', 0xff, 0xfe][..]);
+        let err = read_line_capped(&mut r).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_line_capped_rejects_long_line_without_terminator() {
+        // No newline within the cap: the line is rejected. The cap is checked
+        // after each chunk that `fill_buf` returns, so a reader with small
+        // chunks stops early; this in-memory reader returns everything as one
+        // chunk. (The first line of a script goes through `read_first_line`,
+        // which has its own cap.)
+        let bytes = vec![b'x'; MAX_LINE_LEN + 1];
+        let mut r = io::Cursor::new(&bytes[..]);
+        let err = read_line_capped(&mut r).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("16 KiB"), "got: {err}");
+    }
 }

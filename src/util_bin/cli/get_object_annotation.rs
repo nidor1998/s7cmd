@@ -8,6 +8,10 @@
 //              detect_checksum / check_integrity tracks upstream 1.12.0:
 //              SHA512, MD5 and the XXHASH family are verified, not rejected.
 //              Report println made pipe-safe (ported from s3util-rs 1.9.2).
+//              File mode of <OUTFILE> (persist_temp_file and its helpers):
+//              ported from s3util-rs PR #51, storage/local/fs_util.rs. Replace
+//              them with s3util_rs::storage::local::fs_util::persist_temp_file
+//              once a release that has it is pinned.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -16,6 +20,8 @@ use anyhow::{Context, Result};
 use aws_sdk_s3::operation::get_object_annotation::GetObjectAnnotationOutput;
 use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumType, ServerSideEncryption};
 use tempfile::NamedTempFile;
+#[cfg(unix)]
+use tracing::debug;
 use tracing::{info, warn};
 
 use s3util_rs::config::ClientConfig;
@@ -174,7 +180,8 @@ fn verify_saved_file(
 /// The verify runs *before* the rename, so a corrupt write (or any integrity
 /// mismatch) aborts with `Err` while the temp file is dropped and any
 /// pre-existing `outfile` is left untouched — a real run never replaces a good
-/// copy with unverified data. Factored out of [`run_get_object_annotation`] so
+/// copy with unverified data. The temp file is 0o600 until it is verified; the
+/// rename gives it its final mode (see [`persist_temp_file`]). Factored out of [`run_get_object_annotation`] so
 /// this write→verify→persist ordering is unit-testable without a live S3 client.
 #[allow(clippy::too_many_arguments)]
 fn write_verified_output(
@@ -218,9 +225,167 @@ fn write_verified_output(
     )
     .with_context(|| format!("aborted saving to {outfile}; the destination was left untouched"))?;
 
-    tmp.persist(path)
+    persist_temp_file(tmp, path)
         .map_err(|e| anyhow::anyhow!("persisting annotation payload to {outfile}: {e}"))?;
     Ok(())
+}
+
+/// Moves the temporary file to `real_path`.
+///
+/// The temporary file is 0o600 while it is written and verified. On Unix, just
+/// before the rename, it gets its final mode:
+/// - when an existing regular file is overwritten, its permission bits (except
+///   setuid/setgid/sticky), so that overwriting never loosens access that was
+///   set on it. The new file is owned by the user running the command, so it is
+///   first given the old file's group (which succeeds when that user is a member
+///   of it). When it still has another group, its group bits are restricted to
+///   the old file's "other" bits, because the members of the new group may only
+///   have had "other" access to the old file. ACLs are not supported: the ACL
+///   of the old file is not copied, and an ACL that the new file inherits from
+///   a default ACL of the directory is not removed. On a file with an extended
+///   POSIX ACL the group bits are the ACL mask, so the owning group of the new
+///   file may get more access than its ACL entry gave it on the old file, and
+///   the old mode becomes the mask of the inherited entries;
+/// - otherwise, the mode that any new file created in that directory gets
+///   (0o666 restricted by the umask, or by a default ACL).
+///
+/// The data is already written and verified at this point, so a failure to work
+/// out or apply the final mode does not fail the command: a warning is logged
+/// and the file is persisted with 0o600. This happens, for example, on
+/// filesystems that reject chmod (some FUSE, SMB/CIFS or vfat mounts), when
+/// the probe file cannot be created because the disk or quota is full, or when
+/// the metadata of `real_path` cannot be read for another reason than the file
+/// not existing.
+fn persist_temp_file(temp_file: NamedTempFile, real_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = temp_file.path().parent().unwrap_or(Path::new("."));
+        if let Some(mode) = final_mode(temp_file.as_file(), real_path, directory)
+            && let Err(e) = temp_file
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+        {
+            let path = real_path.to_string_lossy();
+            warn!(
+                path = path.as_ref(),
+                mode = format!("{mode:o}"),
+                error = e.to_string(),
+                "failed to set the file mode. the file is kept with mode 600."
+            );
+        }
+    }
+
+    temp_file.persist(real_path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Returns the final mode for `temp_file`, which is persisted to `real_path`
+/// from `directory`, or `None` (after logging a warning) when it cannot be
+/// worked out: the mode of a new file cannot be probed, or it is not known
+/// whether `real_path` exists.
+///
+/// When `real_path` is an existing regular file, `temp_file` may also be given
+/// its group.
+#[cfg(unix)]
+fn final_mode(temp_file: &std::fs::File, real_path: &Path, directory: &Path) -> Option<u32> {
+    match std::fs::symlink_metadata(real_path) {
+        Ok(metadata) if metadata.is_file() => Some(existing_file_mode(temp_file, &metadata)),
+        // The file may exist with a mode that must be kept, so the mode of a
+        // new file is not applied.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            let path = real_path.to_string_lossy();
+            warn!(
+                path = path.as_ref(),
+                error = e.to_string(),
+                "failed to read the metadata of the file to replace. the file is kept with mode 600."
+            );
+            None
+        }
+        _ => match new_file_mode_in(directory) {
+            Ok(mode) => Some(mode),
+            Err(e) => {
+                let path = real_path.to_string_lossy();
+                warn!(
+                    path = path.as_ref(),
+                    error = format!("{e:#}"),
+                    "failed to determine the mode for a new file. the file is kept with mode 600."
+                );
+                None
+            }
+        },
+    }
+}
+
+/// Returns the mode for `temp_file` that replaces the existing file described
+/// by `existing`.
+///
+/// `temp_file` is first given the existing file's group when it has another
+/// one. If that fails, the group bits are restricted to the existing file's
+/// "other" bits, so that the members of the new group get no access that they
+/// did not have to the existing file.
+#[cfg(unix)]
+fn existing_file_mode(temp_file: &std::fs::File, existing: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = existing.permissions().mode() & 0o777;
+
+    let same_group = match temp_file.metadata() {
+        Ok(metadata) if metadata.gid() == existing.gid() => true,
+        Ok(_) => match std::os::unix::fs::fchown(temp_file, None, Some(existing.gid())) {
+            Ok(()) => true,
+            Err(e) => {
+                debug!(
+                    gid = existing.gid(),
+                    error = e.to_string(),
+                    "failed to give the new file the group of the file it replaces."
+                );
+                false
+            }
+        },
+        Err(e) => {
+            debug!(
+                error = e.to_string(),
+                "failed to read the group of the new file."
+            );
+            false
+        }
+    };
+
+    if same_group {
+        mode
+    } else {
+        restrict_group_bits_to_other_bits(mode)
+    }
+}
+
+#[cfg(unix)]
+fn restrict_group_bits_to_other_bits(mode: u32) -> u32 {
+    let other_bits_as_group_bits = (mode & 0o007) << 3;
+    (mode & 0o707) | (mode & other_bits_as_group_bits)
+}
+
+/// Returns the mode that a new file created with 0o666 in `directory` gets.
+///
+/// The umask cannot be read without setting it (umask(2)), which is
+/// process-wide and would affect files that other threads create meanwhile. So
+/// an empty probe file is created instead, and the kernel applies the umask (or
+/// the directory's default ACL) to it like to any new file. The probe never
+/// holds any data.
+#[cfg(unix)]
+fn new_file_mode_in(directory: &Path) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let probe = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(directory)
+        .context("tempfile::Builder::tempfile_in failed.")?;
+    let mode = probe
+        .as_file()
+        .metadata()
+        .context("std::fs::File::metadata() failed.")?
+        .permissions()
+        .mode()
+        & 0o777;
+    Ok(mode)
 }
 
 /// Runtime entry for
@@ -897,5 +1062,282 @@ mod tests {
             !outfile.exists(),
             "no file may be created when the temp write fails"
         );
+    }
+
+    /// Saves `payload` to `outfile` with nothing to verify but its length.
+    #[cfg(unix)]
+    fn save_unverified(outfile: &Path, payload: &[u8]) {
+        write_verified_output(
+            outfile.to_str().unwrap(),
+            payload,
+            Some(payload.len() as i64),
+            None,
+            None,
+            None,
+            "b",
+            "k",
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_verified_output_gives_a_new_file_the_mode_of_an_ordinary_new_file() {
+        // A saved annotation is an ordinary file: its mode follows the umask
+        // instead of staying at the 0600 of the temp file it was written to.
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("umask_probe");
+        std::fs::File::create(&probe).unwrap();
+        let expected = mode_of(&probe);
+        let outfile = dir.path().join("out.bin");
+
+        save_unverified(&outfile, b"hello world");
+
+        let mode = mode_of(&outfile);
+        assert_eq!(mode, expected, "{mode:o} != {expected:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_verified_output_keeps_the_mode_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let outfile = dir.path().join("out.bin");
+        std::fs::write(&outfile, b"old").unwrap();
+        std::fs::set_permissions(&outfile, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        save_unverified(&outfile, b"new");
+
+        assert_eq!(std::fs::read(&outfile).unwrap(), b"new");
+        let mode = mode_of(&outfile);
+        assert_eq!(mode, 0o640, "{mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_verified_output_drops_setuid_setgid_and_sticky_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        // Content from S3 must never become a setuid executable just because
+        // the file it replaces was one.
+        let dir = tempfile::tempdir().unwrap();
+        let outfile = dir.path().join("tool");
+        std::fs::write(&outfile, b"old").unwrap();
+        std::fs::set_permissions(&outfile, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        assert_eq!(mode_of(&outfile), 0o4755);
+
+        save_unverified(&outfile, b"new");
+
+        let mode = mode_of(&outfile);
+        assert_eq!(mode, 0o755, "{mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_verified_output_replaces_a_file_that_its_owner_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        // The payload is verified on the temp file, before it gets the mode of
+        // the file it replaces, so a write-only <OUTFILE> can still be saved.
+        let dir = tempfile::tempdir().unwrap();
+        let outfile = dir.path().join("write-only.bin");
+        std::fs::write(&outfile, b"old").unwrap();
+        std::fs::set_permissions(&outfile, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        save_unverified(&outfile, b"new");
+
+        let mode = mode_of(&outfile);
+        assert_eq!(mode, 0o200, "{mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_mode_is_none_when_the_probe_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let missing_directory = dir.path().join("missing");
+        let temp_file = NamedTempFile::new_in(dir.path()).unwrap();
+
+        // A new file whose mode cannot be probed is left as it is instead of failing.
+        assert_eq!(
+            final_mode(
+                temp_file.as_file(),
+                &dir.path().join("new.bin"),
+                &missing_directory
+            ),
+            None
+        );
+
+        // An existing file does not need the probe.
+        let existing = dir.path().join("existing.bin");
+        std::fs::write(&existing, b"old").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            final_mode(temp_file.as_file(), &existing, &missing_directory),
+            Some(0o640)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_group_bits_to_other_bits_test() {
+        assert_eq!(restrict_group_bits_to_other_bits(0o660), 0o600);
+        assert_eq!(restrict_group_bits_to_other_bits(0o664), 0o644);
+        assert_eq!(restrict_group_bits_to_other_bits(0o646), 0o646);
+        assert_eq!(restrict_group_bits_to_other_bits(0o674), 0o644);
+        assert_eq!(restrict_group_bits_to_other_bits(0o777), 0o777);
+        assert_eq!(restrict_group_bits_to_other_bits(0o000), 0o000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_verified_output_keeps_the_group_of_the_file_it_replaces() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let outfile = dir.path().join("out.bin");
+        std::fs::write(&outfile, b"old").unwrap();
+        let directory_gid = std::fs::metadata(&outfile).unwrap().gid();
+
+        // Another group that this user is a member of, so that the existing file can be given it.
+        let Ok(output) = std::process::Command::new("id").arg("-G").output() else {
+            return;
+        };
+        let Some(other_gid) = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .filter_map(|gid| gid.parse::<u32>().ok())
+            .find(|gid| *gid != directory_gid)
+        else {
+            return;
+        };
+        std::os::unix::fs::chown(&outfile, None, Some(other_gid)).unwrap();
+        std::fs::set_permissions(&outfile, std::fs::Permissions::from_mode(0o660)).unwrap();
+
+        save_unverified(&outfile, b"new");
+
+        let metadata = std::fs::metadata(&outfile).unwrap();
+        assert_eq!(metadata.gid(), other_gid);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_mode_is_none_when_the_destination_metadata_cannot_be_read() {
+        // <OUTFILE> may exist with a mode that must be kept, but its metadata
+        // cannot be read (here: a path component is a regular file, which is
+        // not a "not found" error). The umask mode of a new file must not be
+        // applied then; the file keeps the 0600 of the temp file.
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_directory = dir.path().join("plain-file");
+        std::fs::write(&not_a_directory, b"x").unwrap();
+        let unreadable = not_a_directory.join("out.bin");
+        let error = std::fs::symlink_metadata(&unreadable).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        let temp_file = NamedTempFile::new_in(dir.path()).unwrap();
+
+        assert_eq!(
+            final_mode(temp_file.as_file(), &unreadable, dir.path()),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_verified_output_err_when_the_outfile_is_a_directory() {
+        // The payload is written and verified, but a file cannot be renamed
+        // onto a directory: the error names the outfile, the directory is left
+        // as it is and the temp file is removed.
+        let dir = tempfile::tempdir().unwrap();
+        let outfile = dir.path().join("a-directory");
+        std::fs::create_dir(&outfile).unwrap();
+        let payload = b"payload bytes";
+
+        let err = write_verified_output(
+            outfile.to_str().unwrap(),
+            payload,
+            Some(payload.len() as i64),
+            None,
+            None,
+            None,
+            "b",
+            "k",
+        )
+        .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("persisting annotation payload to"),
+            "got: {err:#}"
+        );
+        assert!(outfile.is_dir());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "the temp file must not be left behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_file_mode_restricts_the_group_bits_when_the_group_cannot_be_kept() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // The new file cannot be given a group that this user is not a member
+        // of, so the members of its own group get at most the "other" bits of
+        // the file it replaces. Such a file cannot be created without
+        // privileges; a system file stands in for it (only its metadata is
+        // read). Skipped when run as root or when no such file is found.
+        let ids = |flag: &str| -> Option<Vec<u32>> {
+            let output = std::process::Command::new("id").arg(flag).output().ok()?;
+            Some(
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .filter_map(|id| id.parse().ok())
+                    .collect(),
+            )
+        };
+        let (Some(uid), Some(gids)) = (ids("-u"), ids("-G")) else {
+            return;
+        };
+        if uid.first().is_none_or(|uid| *uid == 0) || gids.is_empty() {
+            return;
+        }
+        let candidates = [
+            "/etc/passwd",
+            "/etc/group",
+            "/etc/hosts",
+            "/etc",
+            "/usr",
+            "/",
+        ];
+        let Some(existing) = candidates
+            .iter()
+            .filter_map(|path| std::fs::metadata(path).ok())
+            .find(|metadata| !gids.contains(&metadata.gid()))
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let temp_file = NamedTempFile::new_in(dir.path()).unwrap();
+        let gid_before = temp_file.as_file().metadata().unwrap().gid();
+
+        // A debug-level subscriber, so that the fields of the log line that
+        // reports the failed group change are evaluated too.
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish();
+        let mode = tracing::subscriber::with_default(subscriber, || {
+            existing_file_mode(temp_file.as_file(), &existing)
+        });
+
+        let existing_mode = existing.permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            restrict_group_bits_to_other_bits(existing_mode),
+            "{mode:o} from {existing_mode:o}"
+        );
+        assert_eq!(temp_file.as_file().metadata().unwrap().gid(), gid_before);
     }
 }

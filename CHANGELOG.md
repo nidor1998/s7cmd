@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `batch-run` stopped by Ctrl-C with lines left unrun now exits 130 instead of 0. With `--streaming` this also applies
   when Ctrl-C arrives after at least one line has been read and before the end of the input; a Ctrl-C before
   any line has been read still exits 0.
+- `get-object-annotation` no longer saves `<OUTFILE>` with owner-only permissions (mode 0600) on Unix (see *Fixed*).
+  If the payload must stay private, create `<OUTFILE>` with mode 0600 beforehand. A restrictive umask is not enough:
+  it does not change the mode of an existing file, and it is not applied to a new file in a directory that has a
+  default ACL.
 
 ### Fixed
 
@@ -39,6 +43,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An interrupted run no longer exits 0 when lines were left unrun. The exception is a `--streaming` run interrupted
   before it has read any line, which exits 0.
 - On Windows, native paths in a script no longer lose their backslashes.
+
+#### get-object-annotation
+
+- On Unix, `<OUTFILE>` was always saved with mode 0600, whatever the umask and whatever the mode of the file it
+  replaced. A new file now gets the mode of any new file in that directory (0666 restricted by the umask). A replaced
+  regular file keeps its permission bits and, when possible, its group; setuid, setgid and sticky bits are dropped.
+  The temporary file stays 0600 until the payload is written and verified. If the mode cannot be worked out or
+  applied, a warning is logged and the file is saved with mode 0600.
+- ACLs are not supported. The ACL of a replaced file is not copied, and its permission bits are applied as they are,
+  so where an ACL is involved (on the replaced file, or inherited from a default ACL of the directory) the new file
+  can be accessible to users or groups that could not access the old one.
 
 ## [1.10.0] - 2026-11-28
 
