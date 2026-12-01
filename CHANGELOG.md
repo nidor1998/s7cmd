@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An interrupted run no longer exits 0 when lines were left unrun. The exception is a `--streaming` run interrupted
   before it has read any line, which exits 0.
 - On Windows, native paths in a script no longer lose their backslashes.
+- After Ctrl-C, one more line could occasionally start: a line that Ctrl-C had cut short could finish before
+  `batch-run` itself had registered the interrupt, and the next line was then run in full. A line that ends with
+  exit code 130 now stops the run itself.
 
 #### get-object-annotation
 
