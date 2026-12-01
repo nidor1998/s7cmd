@@ -1120,3 +1120,73 @@ fn sync_without_sigint_exits_zero() {
     }
     let _ = std::fs::remove_dir_all(&local_dir);
 }
+
+/// A second Ctrl+C force-quits a batch whose running line does not react to
+/// the first one. `head-bucket` has no Ctrl+C handling of its own and its
+/// request is never answered, so after the first SIGINT (graceful stop:
+/// wait for the running line) the batch is still waiting; the second one
+/// exits 130 at once, without a summary.
+#[test]
+#[cfg(target_family = "unix")]
+fn batch_run_second_sigint_exits_130_immediately() {
+    // An endpoint that accepts connections and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled endpoint");
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let held: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let accepted = accepted.clone();
+        let held = held.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                held.lock().unwrap().push(stream);
+                accepted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+
+    let script_dir = create_temp_dir("batch_run_second_sigint");
+    let script_path = script_dir.join("script.txt");
+    let line = format!(
+        "head-bucket {} s3://{BUCKET}",
+        target_client_args(&endpoint).join(" "),
+    );
+    std::fs::write(&script_path, format!("{line}\n{line}\n")).expect("write batch script");
+
+    let args = vec![
+        "batch-run".to_string(),
+        script_path.to_string_lossy().into_owned(),
+    ];
+    let mut child = spawn_s7cmd(&args);
+
+    wait_for_count(&mut child, &accepted, 1, "connection(s)");
+    send_sigint(&child);
+    // Longer than the window in which a second signal counts as the same
+    // Ctrl+C delivered twice. The first signal alone must not end the run.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        child.try_wait().expect("failed to poll s7cmd").is_none(),
+        "the first SIGINT must wait for the running line"
+    );
+    send_sigint(&child);
+
+    let status = wait_with_deadline(&mut child, Duration::from_secs(15));
+    let stderr = read_stderr(&mut child);
+
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "expected exit 130 after the second SIGINT, got {status:?}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("second interrupt, exiting immediately"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "the second line must never have run"
+    );
+
+    let _ = std::fs::remove_dir_all(&script_dir);
+}

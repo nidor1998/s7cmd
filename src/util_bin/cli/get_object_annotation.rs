@@ -1243,4 +1243,101 @@ mod tests {
             None
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_verified_output_err_when_the_outfile_is_a_directory() {
+        // The payload is written and verified, but a file cannot be renamed
+        // onto a directory: the error names the outfile, the directory is left
+        // as it is and the temp file is removed.
+        let dir = tempfile::tempdir().unwrap();
+        let outfile = dir.path().join("a-directory");
+        std::fs::create_dir(&outfile).unwrap();
+        let payload = b"payload bytes";
+
+        let err = write_verified_output(
+            outfile.to_str().unwrap(),
+            payload,
+            Some(payload.len() as i64),
+            None,
+            None,
+            None,
+            "b",
+            "k",
+        )
+        .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("persisting annotation payload to"),
+            "got: {err:#}"
+        );
+        assert!(outfile.is_dir());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "the temp file must not be left behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_file_mode_restricts_the_group_bits_when_the_group_cannot_be_kept() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // The new file cannot be given a group that this user is not a member
+        // of, so the members of its own group get at most the "other" bits of
+        // the file it replaces. Such a file cannot be created without
+        // privileges; a system file stands in for it (only its metadata is
+        // read). Skipped when run as root or when no such file is found.
+        let ids = |flag: &str| -> Option<Vec<u32>> {
+            let output = std::process::Command::new("id").arg(flag).output().ok()?;
+            Some(
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .filter_map(|id| id.parse().ok())
+                    .collect(),
+            )
+        };
+        let (Some(uid), Some(gids)) = (ids("-u"), ids("-G")) else {
+            return;
+        };
+        if uid.first().is_none_or(|uid| *uid == 0) || gids.is_empty() {
+            return;
+        }
+        let candidates = [
+            "/etc/passwd",
+            "/etc/group",
+            "/etc/hosts",
+            "/etc",
+            "/usr",
+            "/",
+        ];
+        let Some(existing) = candidates
+            .iter()
+            .filter_map(|path| std::fs::metadata(path).ok())
+            .find(|metadata| !gids.contains(&metadata.gid()))
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let temp_file = NamedTempFile::new_in(dir.path()).unwrap();
+        let gid_before = temp_file.as_file().metadata().unwrap().gid();
+
+        // A debug-level subscriber, so that the fields of the log line that
+        // reports the failed group change are evaluated too.
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish();
+        let mode = tracing::subscriber::with_default(subscriber, || {
+            existing_file_mode(temp_file.as_file(), &existing)
+        });
+
+        let existing_mode = existing.permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            restrict_group_bits_to_other_bits(existing_mode),
+            "{mode:o} from {existing_mode:o}"
+        );
+        assert_eq!(temp_file.as_file().metadata().unwrap().gid(), gid_before);
+    }
 }
