@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**Upgrade notes:**
+
+- `get-object-annotation` no longer saves `<OUTFILE>` with owner-only permissions (mode 0600) on Unix (see *Fixed*).
+  Set a restrictive umask, or create the file with the wanted mode beforehand, if the payload must stay private.
+
+### Fixed
+
+#### get-object-annotation
+
+- On Unix, `<OUTFILE>` was always saved with mode 0600, whatever the umask and whatever the mode of the file it
+  replaced. A new file now gets the mode of any new file in that directory (0666 restricted by the umask). A replaced
+  regular file keeps its permission bits and, when possible, its group; setuid, setgid and sticky bits are dropped,
+  and ACLs are not copied. The temporary file stays 0600 until the payload is written and verified. If the mode cannot
+  be applied, a warning is logged and the file is saved with mode 0600.
+
 ## [1.10.0] - 2026-11-28
 
 Adds the `MD5`, `SHA512`, `XXHASH128`, `XXHASH3` and `XXHASH64` additional checksum algorithms and brings in the bug
