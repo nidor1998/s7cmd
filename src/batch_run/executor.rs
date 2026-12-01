@@ -330,6 +330,24 @@ pub(crate) fn worse_of(a: i32, b: i32) -> i32 {
 /// each dispatched command) handle propagation into in-flight transfers.
 pub type Interrupt = Arc<AtomicBool>;
 
+/// Exit code of a line that its own Ctrl-C handling cut short.
+const EXIT_CODE_INTERRUPTED: i32 = 130;
+
+/// Set `interrupt` when a line reported that Ctrl-C cut it short.
+///
+/// The batch-level listener sets the flag for the same signal, but in
+/// another task, and nothing orders the two: an interrupted line can
+/// return (and, in the parallel executors, free its worker) before the
+/// listener has run. The next line would then start after the Ctrl-C, with
+/// a fresh handler that never sees the signal already delivered. Setting
+/// the flag here, before the line's result is acted on, closes that
+/// window. Must be called before the line's semaphore permit is released.
+fn note_interrupted_line(code: i32, interrupt: &Interrupt) {
+    if code == EXIT_CODE_INTERRUPTED {
+        interrupt.store(true, Ordering::SeqCst);
+    }
+}
+
 pub async fn run_sequential(
     lines: Vec<PreparedLine>,
     opts: ExecutorOptions,
@@ -360,6 +378,7 @@ pub async fn run_sequential(
             break;
         }
         let (_, code) = execute_line(line, &dispatch).await;
+        note_interrupted_line(code, &interrupt);
         progress.tick(code);
         summary.record(code);
         worst = worse_of(worst, code);
@@ -438,10 +457,12 @@ pub async fn run_parallel(
                 let fail_count = Arc::clone(&fail_count);
                 let error_threshold = opts.error_threshold;
                 let continue_on_warning = opts.continue_on_warning;
+                let interrupt = Arc::clone(&interrupt);
                 spawned += 1;
                 joinset.spawn_local(async move {
                     let _permit = permit;
                     let (line_no, code) = execute_line(line, &dispatch).await;
+                    note_interrupted_line(code, &interrupt);
                     if is_stop_worthy(code, continue_on_warning) {
                         let new_count = fail_count.fetch_add(1, Ordering::SeqCst) + 1;
                         if let Some(threshold) = error_threshold
@@ -513,6 +534,7 @@ pub async fn run_sequential_streaming(
             break;
         }
         let (_, code) = execute_line(line, &dispatch).await;
+        note_interrupted_line(code, &interrupt);
         progress.tick(code);
         summary.record(code);
         worst = worse_of(worst, code);
@@ -609,9 +631,11 @@ pub async fn run_parallel_streaming(
                 let fail_count = Arc::clone(&fail_count);
                 let error_threshold = opts.error_threshold;
                 let continue_on_warning = opts.continue_on_warning;
+                let interrupt = Arc::clone(&interrupt);
                 joinset.spawn_local(async move {
                     let _permit = permit;
                     let (line_no, code) = execute_line(line, &dispatch).await;
+                    note_interrupted_line(code, &interrupt);
                     if is_stop_worthy(code, continue_on_warning) {
                         let new_count = fail_count.fetch_add(1, Ordering::SeqCst) + 1;
                         if let Some(threshold) = error_threshold
@@ -1389,21 +1413,20 @@ mod tests {
     //
     // Per-line exit 130 (returned by per-subcommand cancellation
     // handlers when the user hits Ctrl-C) is bucketed as `skipped`,
-    // not `failed`, and does NOT count toward `--max-errors`. When
+    // not `failed`, and does NOT count toward `--max-errors`. It stops
+    // the run like the interrupt it reports (see the next section). When
     // 130 is the only non-zero outcome the process exit surfaces 130;
     // when a real failure is also present, severity ranking puts the
     // failure ahead of the SIGINT.
 
     #[tokio::test]
     async fn sequential_exit_130_buckets_as_skipped_and_does_not_trip_threshold() {
-        // Default threshold (`Some(1)`): if 130 counted, the run would
-        // stop after line 1. Here every line must execute and 130s
-        // accumulate in `skipped`, not `failed`.
-        let lines = make_lines(4);
+        // The 130 lands in `skipped`, not `failed`, and the batch exits 130.
+        let lines = make_lines(3);
         let (code, summary) = run_sequential(
             lines,
             opts(1, Some(1)),
-            fake_dispatch(vec![130, 0, 130, 0]),
+            fake_dispatch(vec![0, 0, 130]),
             no_interrupt(),
         )
         .await;
@@ -1411,43 +1434,133 @@ mod tests {
         assert_eq!(summary.ok, 2);
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.warning, 0);
-        assert_eq!(summary.skipped, 2); // both 130s
+        assert_eq!(summary.skipped, 1);
+        assert!(!summary.threshold_reached);
     }
 
-    /// Parallel mirror: 130s land in `skipped` and do not stop spawning.
+    /// Parallel mirror: lines 1 and 2 start together; the 130 lands in
+    /// `skipped` next to the lines that never started.
     #[tokio::test]
     async fn parallel_exit_130_buckets_as_skipped_and_does_not_trip_threshold() {
         let lines = make_lines(4);
         let (code, summary) = run_parallel(
             lines,
             opts(2, Some(1)),
-            fake_dispatch(vec![130, 0, 130, 0]),
+            fake_dispatch(vec![130, 0]),
             no_interrupt(),
         )
         .await;
         assert_eq!(code, 130);
-        assert_eq!(summary.ok, 2);
+        assert_eq!(summary.ok, 1);
         assert_eq!(summary.failed, 0);
-        assert_eq!(summary.skipped, 2);
+        assert_eq!(summary.skipped, 1 + 2); // line 1 (130) + lines 3,4 (never run)
     }
 
-    /// Sequential: a real failure mid-run still trips the threshold,
-    /// and the trailing `skipped` count reflects BOTH the never-
-    /// dispatched lines AND any earlier 130 (via `+=`).
+    /// Sequential: a real failure outranks a later 130, and the trailing
+    /// `skipped` count reflects BOTH the 130 line AND the never-dispatched
+    /// lines (via `+=`).
     #[tokio::test]
-    async fn sequential_exit_130_then_failure_accumulates_skipped() {
+    async fn sequential_failure_then_exit_130_accumulates_skipped() {
         let lines = make_lines(5);
         let (code, summary) = run_sequential(
             lines,
-            opts(1, Some(1)),
-            fake_dispatch(vec![130, 1]), // line 1 = 130, line 2 = failure → stop
+            opts(1, None), // --continue-on-error: the failure does not stop the run
+            fake_dispatch(vec![1, 130]), // line 1 = failure, line 2 = 130 → stop
             no_interrupt(),
         )
         .await;
         assert_eq!(code, 1); // exit 1 outranks 130 by severity
         assert_eq!(summary.ok, 0);
-        assert_eq!(summary.failed, 1); // line 2
-        assert_eq!(summary.skipped, 1 + 3); // line 1 (130) + lines 3,4,5 (never run)
+        assert_eq!(summary.failed, 1); // line 1
+        assert_eq!(summary.skipped, 1 + 3); // line 2 (130) + lines 3,4,5 (never run)
+    }
+
+    // ---- a line that reports 130 stops the run ----
+    //
+    // A line reports 130 only when its own Ctrl-C handling saw the signal.
+    // The batch-level listener sees the same signal in another task, and
+    // nothing orders the two: the line can return (and, in parallel mode,
+    // free its worker) before that listener has set the shared flag. The
+    // next line must not start in that window, so the executors treat a
+    // line's 130 as the interrupt itself. All tests here pass a flag that
+    // nobody else sets.
+
+    #[tokio::test]
+    async fn sequential_line_reporting_130_stops_the_run() {
+        let interrupt = no_interrupt();
+        let (code, summary) = run_sequential(
+            make_lines(3),
+            opts(1, None),
+            fake_dispatch(vec![130]), // a second call would panic
+            Arc::clone(&interrupt),
+        )
+        .await;
+        assert_eq!(code, 130);
+        assert_eq!(summary.ok, 0);
+        assert_eq!(summary.skipped, 3); // line 1 (130) + lines 2,3 (never run)
+        assert!(interrupt.load(Ordering::SeqCst));
+    }
+
+    /// Two workers, three lines: line 3 waits for a worker, and the worker
+    /// freed by a line that reported 130 must not start it.
+    #[tokio::test]
+    async fn parallel_worker_freed_by_a_line_reporting_130_starts_no_line() {
+        let interrupt = no_interrupt();
+        let (code, summary) = run_parallel(
+            make_lines(3),
+            opts(2, None),
+            fake_dispatch(vec![130, 130]), // a third call would panic
+            Arc::clone(&interrupt),
+        )
+        .await;
+        assert_eq!(code, 130);
+        assert_eq!(summary.ok, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.skipped, 3); // lines 1,2 (130) + line 3 (never run)
+        assert!(interrupt.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn sequential_streaming_line_reporting_130_stops_the_run() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for line in make_lines(3) {
+            tx.send(line).unwrap();
+        }
+        drop(tx);
+        let interrupt = no_interrupt();
+        let (code, summary) = run_sequential_streaming(
+            rx,
+            opts(1, None),
+            fake_dispatch(vec![130]),
+            Arc::clone(&interrupt),
+        )
+        .await;
+        assert_eq!(code, 130);
+        assert_eq!(summary.ok, 0);
+        assert_eq!(summary.skipped, 3);
+        assert!(interrupt.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn parallel_streaming_worker_freed_by_a_line_reporting_130_starts_no_line() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for line in make_lines(3) {
+            tx.send(line).unwrap();
+        }
+        drop(tx);
+        let interrupt = no_interrupt();
+        let (code, summary) = run_parallel_streaming(
+            rx,
+            opts(2, None),
+            fake_dispatch(vec![130, 130]),
+            Arc::clone(&interrupt),
+        )
+        .await;
+        assert_eq!(code, 130);
+        assert_eq!(summary.ok, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.skipped, 3);
+        assert!(interrupt.load(Ordering::SeqCst));
     }
 
     // ---- panic recovery in execute_line ----

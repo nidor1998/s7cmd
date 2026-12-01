@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+#### batch-run
+
+- After Ctrl-C, one more line could occasionally start: a line that Ctrl-C had cut short could finish before
+  `batch-run` itself had registered the interrupt, and the next line was then run in full. A line that ends with
+  exit code 130 now stops the run itself.
+
 ## [1.10.0] - 2026-11-28
 
 Adds the `MD5`, `SHA512`, `XXHASH128`, `XXHASH3` and `XXHASH64` additional checksum algorithms and brings in the bug
