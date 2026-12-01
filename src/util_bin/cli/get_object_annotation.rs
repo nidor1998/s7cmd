@@ -240,18 +240,22 @@ fn write_verified_output(
 ///   first given the old file's group (which succeeds when that user is a member
 ///   of it). When it still has another group, its group bits are restricted to
 ///   the old file's "other" bits, because the members of the new group may only
-///   have had "other" access to the old file. ACLs are not copied: on a file
-///   with an extended POSIX ACL the group bits are the ACL mask, so the owning
-///   group of the new file may get more access than its ACL entry gave it on
-///   the old file;
+///   have had "other" access to the old file. ACLs are not supported: the ACL
+///   of the old file is not copied, and an ACL that the new file inherits from
+///   a default ACL of the directory is not removed. On a file with an extended
+///   POSIX ACL the group bits are the ACL mask, so the owning group of the new
+///   file may get more access than its ACL entry gave it on the old file, and
+///   the old mode becomes the mask of the inherited entries;
 /// - otherwise, the mode that any new file created in that directory gets
 ///   (0o666 restricted by the umask, or by a default ACL).
 ///
 /// The data is already written and verified at this point, so a failure to work
 /// out or apply the final mode does not fail the command: a warning is logged
 /// and the file is persisted with 0o600. This happens, for example, on
-/// filesystems that reject chmod (some FUSE, SMB/CIFS or vfat mounts) or when
-/// the probe file cannot be created because the disk or quota is full.
+/// filesystems that reject chmod (some FUSE, SMB/CIFS or vfat mounts), when
+/// the probe file cannot be created because the disk or quota is full, or when
+/// the metadata of `real_path` cannot be read for another reason than the file
+/// not existing.
 fn persist_temp_file(temp_file: NamedTempFile, real_path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -278,7 +282,8 @@ fn persist_temp_file(temp_file: NamedTempFile, real_path: &Path) -> std::io::Res
 
 /// Returns the final mode for `temp_file`, which is persisted to `real_path`
 /// from `directory`, or `None` (after logging a warning) when it cannot be
-/// worked out.
+/// worked out: the mode of a new file cannot be probed, or it is not known
+/// whether `real_path` exists.
 ///
 /// When `real_path` is an existing regular file, `temp_file` may also be given
 /// its group.
@@ -286,6 +291,17 @@ fn persist_temp_file(temp_file: NamedTempFile, real_path: &Path) -> std::io::Res
 fn final_mode(temp_file: &std::fs::File, real_path: &Path, directory: &Path) -> Option<u32> {
     match std::fs::symlink_metadata(real_path) {
         Ok(metadata) if metadata.is_file() => Some(existing_file_mode(temp_file, &metadata)),
+        // The file may exist with a mode that must be kept, so the mode of a
+        // new file is not applied.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            let path = real_path.to_string_lossy();
+            warn!(
+                path = path.as_ref(),
+                error = e.to_string(),
+                "failed to read the metadata of the file to replace. the file is kept with mode 600."
+            );
+            None
+        }
         _ => match new_file_mode_in(directory) {
             Ok(mode) => Some(mode),
             Err(e) => {
@@ -1205,5 +1221,26 @@ mod tests {
         let metadata = std::fs::metadata(&outfile).unwrap();
         assert_eq!(metadata.gid(), other_gid);
         assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_mode_is_none_when_the_destination_metadata_cannot_be_read() {
+        // <OUTFILE> may exist with a mode that must be kept, but its metadata
+        // cannot be read (here: a path component is a regular file, which is
+        // not a "not found" error). The umask mode of a new file must not be
+        // applied then; the file keeps the 0600 of the temp file.
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_directory = dir.path().join("plain-file");
+        std::fs::write(&not_a_directory, b"x").unwrap();
+        let unreadable = not_a_directory.join("out.bin");
+        let error = std::fs::symlink_metadata(&unreadable).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        let temp_file = NamedTempFile::new_in(dir.path()).unwrap();
+
+        assert_eq!(
+            final_mode(temp_file.as_file(), &unreadable, dir.path()),
+            None
+        );
     }
 }
