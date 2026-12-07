@@ -189,9 +189,10 @@ Contains breaking changes for `batch-run` scripts on Windows and for `clean` Lua
 
 #### create-bucket
 
-- `--tagging` no longer replaces the tags of an existing bucket. In `us-east-1`, `CreateBucket` succeeds for a bucket
-  the caller already owns, and the following `PutBucketTagging` replaced its whole tag set. With `--if-not-exists`,
-  an existing bucket is still skipped with exit 0.
+- `--tagging` now refuses a bucket that already exists. In `us-east-1`, `CreateBucket` succeeds for a bucket the
+  caller already owns, and the following `PutBucketTagging` replaced its whole tag set. The check is a `HeadBucket`
+  request before `CreateBucket`, so a bucket that another process creates between the two can still have its tags
+  replaced. With `--if-not-exists`, an existing bucket is still skipped with exit 0.
 
 #### get-object-annotation
 

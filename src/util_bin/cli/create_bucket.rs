@@ -1,6 +1,10 @@
 // Vendored from s3util-rs@1.12.2
 //   src/bin/s3util/cli/create_bucket.rs
-// Adjustments: none — the upstream file already targets `super::ExitStatus`.
+// Adjustments: the run_create_bucket doc comment describes the HeadBucket
+//              check as a preflight that cannot close the race with another
+//              process creating the bucket (upstream says an existing
+//              bucket's tags are never replaced). The code is unchanged; the
+//              upstream file already targets `super::ExitStatus`.
 
 use anyhow::Result;
 use tracing::info;
@@ -16,9 +20,11 @@ use super::tagging::parse_tagging_to_tags;
 /// Runtime entry for `s3util create-bucket s3://<BUCKET>`.
 ///
 /// Issues `CreateBucket` using the region from `--target-region`. With
-/// `--tagging`, follows up with `PutBucketTagging`; a bucket that exists, or
-/// whose absence `HeadBucket` cannot confirm, is refused first (exit 1) so an
-/// existing bucket's tags are never replaced. If the tagging step fails
+/// `--tagging`, follows up with `PutBucketTagging`. A preflight `HeadBucket`
+/// first refuses a bucket that exists, or whose absence it cannot confirm
+/// (exit 1). The preflight cannot stop another process from creating the
+/// bucket between the check and `CreateBucket`; in that window the tagging
+/// step can still replace that bucket's tags. If the tagging step fails
 /// after the bucket has been created, exits with [`ExitStatus::Warning`]
 /// (exit code 3) and logs a warning explaining the partial state.
 /// No automatic rollback is performed.
