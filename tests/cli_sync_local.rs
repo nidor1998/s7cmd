@@ -160,14 +160,14 @@ mod unreadable_directory {
         }
     }
 
-    /// The same applies to a local target that cannot be listed: the stale
-    /// files in the part that could be listed must not be deleted either.
-    /// The source has nothing under `denied/`, so nothing is written there
-    /// and the listing failure is the only thing that can fail the sync.
-    /// Before s3sync 1.64.1 the directory was skipped with a warning and
-    /// `stale.dat` was deleted.
+    /// A local target directory that cannot be listed is skipped with a
+    /// warning, even with `--delete`: only the source listing decides what is
+    /// deleted, so `stale.dat`, which is not in the source, is still deleted,
+    /// and the unlisted `denied/b.dat` is left alone. The source has nothing
+    /// under `denied/`, so nothing is written there. s3sync 1.64.1 made this
+    /// an error that deleted nothing; s3sync 1.65.0 restored the warning.
     #[test]
-    fn delete_fails_and_deletes_nothing_when_target_directory_is_unreadable() {
+    fn delete_skips_unreadable_target_directory_with_a_warning() {
         for max_parallel_listings in ["1", "16"] {
             let source = tempfile::tempdir().unwrap();
             let target = tempfile::tempdir().unwrap();
@@ -187,14 +187,14 @@ mod unreadable_directory {
 
             assert_eq!(
                 code,
-                Some(1),
+                Some(3),
                 "--max-parallel-listings {max_parallel_listings}: an unreadable target directory \
-                 must fail a --delete sync; stdout={stdout}\nstderr={stderr}"
+                 must be a warning; stdout={stdout}\nstderr={stderr}"
             );
             assert_eq!(
                 files_under(target.path()),
-                set_of(&ALL_TARGET_FILES),
-                "--max-parallel-listings {max_parallel_listings}: nothing may be deleted"
+                set_of(&["denied/b.dat", "readable/a.dat"]),
+                "--max-parallel-listings {max_parallel_listings}: only stale.dat may be deleted"
             );
         }
     }

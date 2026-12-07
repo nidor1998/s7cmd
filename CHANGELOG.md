@@ -5,7 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.11.0] - 2026-12-07
+
+Bug-fix release. We've identified bugs using Fable 5.2 and fixed all major ones. Brings in the bug fixes of s3sync
+1.65.0, s3util-rs 1.12.2, s3rm-rs 1.8.0 and s3ls-rs 1.4.3, and fixes `mv`, `batch-run` and `get-object-annotation`.
+Contains breaking changes for `batch-run` scripts on Windows and for `clean` Lua filters.
 
 **Upgrade notes:**
 
@@ -16,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value `a=\x\`, with no error in either case. A `\"` that leaves a quote unclosed, as in `cp a\"b`, fails with a
   quoting error. Write a path with single backslashes, put a word that contains spaces in quotes, and put a word that
   contains one kind of quote inside the other kind (`--tagging 'a="x"'`). Other platforms are unchanged.
+- `clean`: a Lua `filter()` must now return a boolean or `nil` (see *Changed*). **Breaking** for scripts that rely on
+  Lua truthiness.
 - `mv` between two S3 locations with the same key, when the same bucket is given with two endpoint settings that are
   not written the same way or when either side is an access point ARN or alias, now sends a `HeadObject` request for
   the target and the source before copying. The target credentials need `s3:GetObject` on the target key and
@@ -23,29 +29,170 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   different objects" and copies nothing. The same happens when an object already at the target key cannot be read
   with the command's `--target-sse-c` settings (it is not SSE-C encrypted with the given key, or it is SSE-C
   encrypted and no target key was given). Use `cp`, then `rm`.
+- `create-bucket --tagging` now sends `HeadBucket` first, which needs `s3:ListBucket`. It exits 1 without creating or
+  tagging anything when the bucket already exists or the check fails.
 - `batch-run` stopped by Ctrl-C with lines left unrun now exits 130 instead of 0. With `--streaming` this also applies
   when Ctrl-C arrives after at least one line has been read and before the end of the input; a Ctrl-C before
   any line has been read still exits 0.
-- `get-object-annotation` no longer saves `<OUTFILE>` with owner-only permissions (mode 0600) on Unix (see *Fixed*).
-  If the payload must stay private, create `<OUTFILE>` with mode 0600 beforehand. A restrictive umask is not enough:
-  it does not change the mode of an existing file, and it is not applied to a new file in a directory that has a
-  default ACL.
+- Files downloaded by `sync`, `cp` and `mv`, and the `<OUTFILE>` of `get-object-annotation`, are no longer saved with
+  owner-only permissions (mode 0600) on Unix (see *Fixed*): a new file gets the mode of any new file in its directory
+  (0644 with the common umask 022), and a replaced file keeps its mode. To keep files private, use a restrictive
+  umask such as `umask 077`, or create the file with mode 0600 beforehand. A umask does not change the mode of a file
+  that is replaced, and it is not applied to a new file in a directory that has a default ACL.
+- `--source-profile` / `--target-profile` now take every setting of the named profile, including `endpoint_url`, and
+  `--aws-config-file` / `--aws-shared-credentials-file` are honored without a profile, in every subcommand except
+  `sync`, `ls` and `clean`. Requests can therefore go to a different endpoint, or be signed with different
+  credentials, than before.
+- Option combinations that were accepted and then ignored or misbehaved are now argument errors: in `sync`,
+  `--point-in-time` with `--sync-latest-tagging` or `--sync-latest-object-annotations`, `--report-sync-status` with
+  `--check-size` or `--check-mtime-and-additional-checksum`, and `--metadata` with a local target; in `cp`/`mv`,
+  `--if-none-match` or `--metadata` with a local or stdout target.
+- `sync` now pins the reads of a multipart S3 source to the ETag of the first chunk with `If-Match`. With S3-compatible
+  storage that rejects `If-Match` on ranged requests, every multipart object is skipped; pass
+  `--disable-multipart-source-if-match`.
+
+### Added
+
+#### sync
+
+- Added `--disable-multipart-source-if-match`, to turn off the `If-Match` pinning of multipart source reads (see
+  *Fixed*).
+
+### Security
+
+- Updated `serde_json` to `v1.0.157` to address [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649) and
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650).
 
 ### Fixed
+
+#### All subcommands except sync, ls and clean
+
+- An S3 path whose bucket part contains user info, a port, or a tab or newline is now rejected with an argument error.
+  Previously `s3://staging@prod-bucket/key` and `s3://prod-bucket:9000/key` addressed `prod-bucket`.
+- `--source-profile` / `--target-profile` now take every setting from the named profile, read from `--aws-config-file`
+  when given. Previously only the credentials and the region did, and `endpoint_url`, `use_fips_endpoint`,
+  `use_dualstack_endpoint` and similar settings came from the default profile (or `AWS_PROFILE`), so a request signed
+  for one profile could be sent to another profile's endpoint. An explicit `--source-endpoint-url` /
+  `--target-endpoint-url` still wins.
+- `--aws-config-file` and `--aws-shared-credentials-file` are now honored when no profile is given; previously the
+  default credential chain read `~/.aws/config` and `~/.aws/credentials`. When the credentials come from the default
+  chain, the region is read from the given config file too (not with access keys or `--*-no-sign-request`).
+  Environment variables such as `AWS_ACCESS_KEY_ID` and `AWS_REGION` still take precedence.
+- Access point ARNs of every AWS partition (`arn:aws-cn:`, `arn:aws-us-gov:`, ...) and of S3 on Outposts are accepted.
+
+#### sync
+
+- `--delete` no longer deletes target objects that still exist in the S3 source after the source listing failed. The
+  deletion stage could start before the listing error was recorded; it now never starts after a failed listing.
+- `--delete` no longer deletes target objects when a local source file or directory vanished during the listing or a
+  symlink's target was not found. The sync now fails and deletes nothing. With `--filter-exclude-regex` (and without
+  `--delete-excluded`) it fails only if it would delete an object under such a path. A source path that is itself a
+  symlink is always followed, even with `--ignore-symlinks`. Without `--delete` these are still skipped silently.
+- A socket, FIFO or device file in the source is now skipped with a warning instead of a debug log, because the object
+  at its key is deleted from the target with `--delete`.
+- `--delete` no longer removes files just downloaded from S3, to download them again on the next run, when the source
+  prefix has no trailing slash or a key contains `//` (or, on Windows, a backslash). Two S3 keys that are stored in the
+  same local file are now reported with a warning.
+- An object overwritten during a multipart transfer is no longer spliced from the old and the new content. Parts 2..N
+  are read with `If-Match` on the first chunk's ETag; a modified object is skipped with a warning and synced on the
+  next run. This also applies to multipart downloads to local storage.
+- A source object overwritten after it was listed is no longer synced as a success with the wrong content (a larger
+  single-part object was truncated). The downloaded size is compared with the listed size; on a difference the object
+  is skipped with a warning (an error with `--warn-as-error`). A source that shrank during a ranged transfer is now
+  skipped the same way instead of failing the sync.
+- `--point-in-time` now applies the filters (size, mtime, regex, Lua and user-defined) to the version at that time,
+  not to every listed version, so a filter can no longer restore an older version or a deleted object.
+- `--point-in-time` with `--sync-latest-tagging` or `--sync-latest-object-annotations` is now rejected. The latest
+  tagging and annotations were copied instead of those at the point in time.
+- With `--enable-versioning` or `--point-in-time`, a source version removed after the listing (e.g. by a lifecycle
+  rule) is now skipped with a warning instead of failing the sync.
+- Objects are no longer copied again on every run with `--check-etag` and `--sync-latest-tagging` or
+  `--sync-latest-object-annotations`.
+- An object whose additional checksums match but whose sizes differ is now synced with a warning instead of skipped,
+  and reported as a checksum mismatch by `--report-sync-status`.
+- An object whose ETags match but whose sizes differ no longer causes a panic ("ETags are same but sizes are
+  different."); it is synced with a warning and reported as an ETag mismatch by `--report-sync-status`.
+- A newer source object is no longer skipped on every run by `--check-mtime-and-additional-checksum` when either side
+  has no additional checksum, or by `--check-mtime-and-etag` when the ETags cannot be compared (e.g. SSE-KMS). It is
+  synced if it is newer. `--check-additional-checksum` and `--check-etag` still skip such an object with a warning.
+- `--report-sync-status` is now rejected with `--check-size`, where it produced an empty report and exit 0 even when
+  objects differed, and with `--check-mtime-and-additional-checksum`, where it reported the ETag.
+- The final checksum of an S3 source object is now read with the source object's algorithm, not the target's
+  `--additional-checksum-algorithm`. A full-object checksum failed with "failed to get object attributes
+  information", and a ranged transfer reported a false mismatch. An S3 target with a different algorithm now skips
+  the verification with a warning.
+- The "additional checksum algorithm is different from the target storage" warning is no longer reported for every
+  object with `--enable-additional-checksum` (or an Express One Zone source) when the S3 target has no
+  `--additional-checksum-algorithm`.
+- Local files are now hashed through a buffer of at most 8MiB. A whole object was read into memory for a full-object
+  checksum or a single-part object verified with `--auto-chunksize`, so a large download could exhaust memory.
+- An upload that needs more than 10,000 parts now fails before it starts, with the smallest `--multipart-chunksize`
+  that fits, instead of failing after 10,000 parts on every retry. `--auto-chunksize` is not affected.
+- After a part of a multipart transfer fails, no further part is started. Previously the failure was noticed only
+  once every part had been started. This also applies to multipart downloads to local storage.
+- Files downloaded to local storage are no longer always saved with mode 0600 (see *Upgrade notes*). An overwritten
+  file keeps its group, or else its group bits are restricted to its "other" bits. If the mode cannot be applied
+  (e.g. on a mount that rejects `chmod`), the file is kept with mode 0600 and a warning, instead of failing.
+- A named pipe (FIFO) in the local source or at a local target path no longer hangs the sync. Special files are
+  skipped as non-regular files without being opened.
+- A key not ending in `/` whose local target path is a directory now fails with an error instead of a panic or being
+  silently left unsynced.
+- A local file name that is not valid UTF-8 no longer causes a panic; it is skipped with a warning (an error with
+  `--warn-as-error` or with `--delete` in a local source). With `--max-parallel-listings`, a directory with such a
+  name is no longer skipped silently with every file under it.
+- A local file whose metadata or ETag cannot be read no longer fails the whole listing without a warning. It is
+  skipped with a warning, and fails the sync only with `--warn-as-error` or with `--delete` in a local source.
+- Fixed a panic in a local target for a key that consists only of slashes (e.g. `/`).
+- Fixed a panic when a local file was removed while it was being listed.
+- Fixed a panic when an S3-compatible storage omitted `IsTruncated` from a `ListObjectsV2`, `ListObjectVersions` or
+  `GetObjectAttributes` response. An empty later page of object parts no longer discards the parts already
+  collected, and a list of parts shorter than the object's part count is now an error instead of producing a wrong
+  checksum or chunk layout.
+- Fixed a panic with `--auto-chunksize` for a single-part object of 5MiB or more with an additional checksum when its
+  final checksum was unknown.
+- `--max-delete N` now allows N deletions instead of N-1 (`--max-delete 1` deleted nothing).
+- `--metadata` with a local target is now rejected with an argument error instead of being silently ignored.
+- A Lua event callback that runs out of memory (`--lua-vm-memory-limit`) no longer causes a panic; a warning is logged.
+- A Lua preprocess callback that returns a wrongly typed `upload_metadata` field (e.g. `cache_control = true`) now
+  fails the upload of the object with a preprocess error instead of silently clearing that field.
+- `--lua-callback-timeout-milliseconds` now applies to the top level of a Lua script, so a long or endless loop there
+  no longer hangs the startup.
+- `--lua-vm-memory-limit` values above 5GiB are now rejected by the argument check instead of failing later.
+
+#### cp, mv
+
+- `--if-none-match` and `--metadata` are rejected with a local or stdout target. They were ignored, so an existing
+  local file was overwritten and `mv` then deleted the source.
+- Downloaded files are no longer always saved with mode 0600 (see *Upgrade notes*). An overwritten file keeps its
+  group, or else its group bits are reduced to its "other" bits. The file stays 0600 while the download is in
+  progress. If the final mode cannot be applied, the file is kept as 0600 and a warning is logged.
+- An upload that needs more than 10,000 parts is rejected before it starts, with the smallest `--multipart-chunksize`
+  that fits. A stdin upload, whose size is not known in advance, stops with an error at part 10,001 instead of
+  sending it.
+- After a part of a multipart upload (including stdin and `--auto-chunksize` uploads) or download fails, no further
+  parts are started, and a stdin upload stops at once even while it is waiting for input.
+- A Ctrl-C that arrives while a part is waiting for a free upload slot no longer starts that part.
+- Verifying a local file now reads it in 1MiB pieces instead of loading a whole part, or the whole file, into memory.
+- Copies from an Express One Zone directory bucket to a general purpose bucket are now verified with a full-object
+  `CRC64NVME` checksum instead of ending with a warning. `--additional-checksum-algorithm` still selects another
+  algorithm, and `--disable-express-one-zone-additional-checksum` turns this off.
+- S3-to-S3 copies between a general purpose bucket and an Express One Zone directory bucket no longer request the
+  source's storage class, which the target rejected. The target bucket's default class is used; between buckets of
+  the same type the source's class is still kept, and `--storage-class` still takes precedence.
+- `--server-side-copy` from an access point given as an ARN now sends the copy source as
+  `<access point ARN>/object/<key>`, as S3 requires (through the outpost for S3 on Outposts). S3 rejected the copy.
 
 #### mv
 
 - `mv` no longer copies an object onto itself and then deletes it when source and target name the same object through
   two spellings of one endpoint or through an access point.
 
-#### batch-run
+#### create-bucket
 
-- An interrupted run no longer exits 0 when lines were left unrun. The exception is a `--streaming` run interrupted
-  before it has read any line, which exits 0.
-- On Windows, native paths in a script no longer lose their backslashes.
-- After Ctrl-C, one more line could occasionally start: a line that Ctrl-C had cut short could finish before
-  `batch-run` itself had registered the interrupt, and the next line was then run in full. A line that ends with
-  exit code 130 now stops the run itself.
+- `--tagging` now refuses a bucket that already exists. In `us-east-1`, `CreateBucket` succeeds for a bucket the
+  caller already owns, and the following `PutBucketTagging` replaced its whole tag set. The check is a `HeadBucket`
+  request before `CreateBucket`, so a bucket that another process creates between the two can still have its tags
+  replaced. With `--if-not-exists`, an existing bucket is still skipped with exit 0.
 
 #### get-object-annotation
 
@@ -57,6 +204,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ACLs are not supported. The ACL of a replaced file is not copied, and its permission bits are applied as they are,
   so where an ACL is involved (on the replaced file, or inherited from a default ACL of the directory) the new file
   can be accessible to users or groups that could not access the old one.
+
+#### clean
+
+- After Ctrl-C, `--max-delete` or a fatal error in another worker, `clean` no longer issues `DeleteObject` fallback
+  retries or waits out the retry interval. Objects whose fallback was cancelled are reported as failed. A fallback
+  request already in flight is waited for at most 1 second and then abandoned (S3 may still carry it out).
+- `clean` now waits until every stage has recorded its result before choosing its exit code. Previously an error from
+  a stage that had just failed could be missed, and the `PIPELINE_ERROR` event skipped.
+- After a cancellation, a stage that is still running 3 seconds later (a listing request in retry backoff, a stalled
+  `DeleteObjects` request, a blocked filter or event callback) is aborted, and the run ends with a warning (an error
+  with `--warn-as-error`) because its statistics and events may be incomplete. Ctrl-C still exits 130. Objects of a
+  `DeleteObjects` request that had not returned by then can be deleted without being counted.
+- A filter or event callback that blocks its thread beyond that cannot be interrupted and runs on until it returns;
+  `clean` does not wait for it. While it holds the event callback, the `PIPELINE_ERROR`, `DELETE_CANCEL`,
+  `PIPELINE_END` and `STATS_REPORT` events are dropped if they cannot be delivered within a further 3 seconds.
+- `--json-tracing` can now be combined with `--dry-run`. It required `--force`, which conflicts with `--dry-run`.
+
+#### ls
+
+- Ctrl-C now interrupts a list request that is already in flight. A stalled connection could not be interrupted, and
+  a request in retry backoff delayed shutdown until all attempts had finished.
+
+#### batch-run
+
+- An interrupted run no longer exits 0 when lines were left unrun. The exception is a `--streaming` run interrupted
+  before it has read any line, which exits 0.
+- [Breaking change] On Windows, native paths in a script no longer lose their backslashes.
+- After Ctrl-C, one more line could occasionally start: a line that Ctrl-C had cut short could finish before
+  `batch-run` itself had registered the interrupt, and the next line was then run in full. A line that ends with
+  exit code 130 now stops the run itself.
+
+### Changed
+
+- [Breaking change] `clean`: a Lua `filter()` (`--filter-callback-lua-script`) must now return a boolean or `nil`.
+  Lua treats every value except `nil` and `false` as true, so a script that returned `0` or `"false"` to keep an
+  object deleted it. Any other value now stops the run with exit code 1; `nil` still keeps the object. For example,
+  `return string.find(obj.key, "%.tmp$")` becomes `return string.find(obj.key, "%.tmp$") ~= nil`. Objects selected
+  before the first bad return value may already be deleted, so check an updated script with `--dry-run` first.
+- `sync --delete`: a local target directory or file that cannot be read is skipped with a warning again (an error with
+  `--warn-as-error`), as before 1.10.0. Only the source listing decides what is deleted.
+- s3sync `v1.64.1 -> v1.65.0`
+- s3util-rs `v1.12.1 -> v1.12.2`
+- s3rm-rs `v1.7.2 -> v1.8.0`
+- s3ls-rs `v1.4.2 -> v1.4.3`
+- aws-sdk-s3 `v1.161.0 -> v1.163.0`
+- Updated other dependencies
+
+### Underlying libraries
+
+```toml
+s3sync = "=1.65.0"
+s3util-rs = "=1.12.2"
+s3rm-rs = "=1.8.0"
+s3ls-rs = "=1.4.3"
+```
 
 ## [1.10.0] - 2026-11-28
 
