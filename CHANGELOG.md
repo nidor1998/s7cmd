@@ -58,6 +58,11 @@ Contains breaking changes for `batch-run` scripts on Windows and for `clean` Lua
 - Added `--disable-multipart-source-if-match`, to turn off the `If-Match` pinning of multipart source reads (see
   *Fixed*).
 
+### Security
+
+- Updated `serde_json` to `v1.0.157` to address [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649) and
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650).
+
 ### Fixed
 
 #### All subcommands except sync, ls and clean
