@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- [Breaking change] The following options are no longer read from environment variables, matching the same change in
+  s3sync, s3util-rs, s3rm-rs and s3ls-rs. Their variable names are too generic: a shell, a CI system or another tool
+  may set them for an unrelated purpose, which could silently change what s7cmd does (e.g. `FORCE=true` skipped the
+  `clean` confirmation prompt, `DELETE=true` enabled `sync --delete`, and `POLICY=<file>` supplied the policy document
+  of `put-bucket-policy`). Set these options on the command line instead.
+    - All subcommands that have it: `--dry-run` (`DRY_RUN`)
+    - `sync`, `cp`, `mv`: `--if-none-match` (`IF_NONE_MATCH`), `--content-type` (`CONTENT_TYPE`), `--content-encoding`
+      (`CONTENT_ENCODING`), `--content-language` (`CONTENT_LANGUAGE`), `--content-disposition`
+      (`CONTENT_DISPOSITION`), `--cache-control` (`CACHE_CONTROL`), `--expires` (`EXPIRES`), `--metadata`
+      (`METADATA`), `--tagging` (`TAGGING`), `--acl` (`ACL`), `--sse` (`SSE`)
+    - `sync`: `--delete` (`DELETE`), `--if-match` (`IF_MATCH`)
+    - `clean`: `--force` (`FORCE`), `--batch-size` (`BATCH_SIZE`), `--if-match` (`IF_MATCH`)
+    - `ls`: `--recursive` (`RECURSIVE`), `--max-depth` (`MAX_DEPTH`), `--sort` (`SORT`), `--reverse` (`REVERSE`),
+      `--header` (`HEADER`), `--json` (`JSON`), `--tsv` (`TSV`)
+    - `put-object-tagging`, `put-bucket-tagging`, `create-bucket`: `--tagging` (`TAGGING`)
+    - `presign --expires-in` (`EXPIRES_IN`), `restore --days` (`DAYS`) and `--tier` (`TIER`), and the policy file
+      argument of `put-bucket-policy` (`POLICY`)
+
+  All other options are still read from their environment variables.
+
 ## [1.11.0] - 2026-12-07
 
 Bug-fix release. We've identified bugs using Fable 5.2 and fixed all major ones. Brings in the bug fixes of s3sync

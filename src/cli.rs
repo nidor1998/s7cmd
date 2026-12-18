@@ -489,6 +489,7 @@ fn build_cli_command() -> clap::Command {
             // the top-level `s7cmd --version`; drop the per-subcommand flag
             // so every subcommand behaves like `cp` (no `--version`).
             let sub = sub.version(None::<&'static str>).disable_version_flag(true);
+            let sub = clear_conflict_prone_env(sub);
             hide_credential_env_values(sub)
         });
     }
@@ -516,6 +517,87 @@ pub fn subcommand_for_error(name: &str) -> clap::Command {
         Some(sub) => sub.clone().bin_name(format!("s7cmd {name}")),
         None => BUILT.clone(),
     }
+}
+
+/// Environment variable names that s7cmd does not read, although the
+/// pinned upstream args structs declare them with clap's `env` attribute.
+///
+/// Upstream derives each env name from the flag name with no prefix, so
+/// `--delete` reads `DELETE`, `--force` reads `FORCE`, `--dry-run` reads
+/// `DRY_RUN`. Names this generic are routinely exported for unrelated
+/// purposes (a shell, a CI system, another tool), and an ambient one
+/// silently changes what a command does: `FORCE=true s7cmd clean` skips the
+/// confirmation prompt, `DELETE=true s7cmd sync` deletes target objects,
+/// `DRY_RUN=true` turns a command into a no-op that still exits 0.
+///
+/// The list is exactly the set the four libraries removed from their own
+/// derives ("Remove env vars that conflict with common environment variable
+/// names"; unreleased after s3sync 1.65.0, s3util-rs 1.12.2, s3rm-rs 1.8.0
+/// and s3ls-rs 1.4.3), so s7cmd and the standalone tools agree:
+///
+/// - s3sync: `DRY_RUN`, `DELETE`, `IF_MATCH`, `IF_NONE_MATCH`,
+///   `CONTENT_TYPE`, `CONTENT_ENCODING`, `CONTENT_LANGUAGE`,
+///   `CONTENT_DISPOSITION`, `CACHE_CONTROL`, `EXPIRES`, `METADATA`,
+///   `TAGGING`, `ACL`, `SSE`
+/// - s3util-rs: the s3sync names it shares, plus `EXPIRES_IN`, `DAYS`,
+///   `TIER`, `POLICY`
+/// - s3rm-rs: `DRY_RUN`, `FORCE`, `BATCH_SIZE`, `IF_MATCH`
+/// - s3ls-rs: `RECURSIVE`, `MAX_DEPTH`, `SORT`, `REVERSE`, `HEADER`,
+///   `JSON`, `TSV`
+///
+/// Every other option is still read from its environment variable. Once
+/// the pins move to releases that carry the upstream change, this pass is
+/// an idempotent no-op kept as a guard, like `hide_credential_env_values`.
+pub const CONFLICT_PRONE_ENV_NAMES: &[&str] = &[
+    "ACL",
+    "BATCH_SIZE",
+    "CACHE_CONTROL",
+    "CONTENT_DISPOSITION",
+    "CONTENT_ENCODING",
+    "CONTENT_LANGUAGE",
+    "CONTENT_TYPE",
+    "DAYS",
+    "DELETE",
+    "DRY_RUN",
+    "EXPIRES",
+    "EXPIRES_IN",
+    "FORCE",
+    "HEADER",
+    "IF_MATCH",
+    "IF_NONE_MATCH",
+    "JSON",
+    "MAX_DEPTH",
+    "METADATA",
+    "POLICY",
+    "RECURSIVE",
+    "REVERSE",
+    "SORT",
+    "SSE",
+    "TAGGING",
+    "TIER",
+    "TSV",
+];
+
+/// Clear the env source of every argument whose env var name is in
+/// [`CONFLICT_PRONE_ENV_NAMES`], so the value can only come from the
+/// command line. clap then also stops printing `[env: NAME=]` for it.
+///
+/// Uses `mut_args` (in place), not `mut_arg`: `mut_arg` removes the arg and
+/// re-appends it, and clap numbers positionals by their order in the list.
+/// Some listed names belong to positionals (`put-bucket-policy <POLICY>`),
+/// which would otherwise land behind the hidden `[SHELL]` positional.
+fn clear_conflict_prone_env(sub: clap::Command) -> clap::Command {
+    sub.mut_args(|a| {
+        let listed = a
+            .get_env()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| CONFLICT_PRONE_ENV_NAMES.contains(&e));
+        if listed {
+            a.env(None::<&'static str>)
+        } else {
+            a
+        }
+    })
 }
 
 /// Mark every env-backed credential argument `hide_env_values` so a secret
@@ -767,5 +849,105 @@ mod tests {
         assert!(parse_parallel("abc").is_err());
         assert!(parse_parallel("").is_err());
         assert!(parse_parallel("-1").is_err());
+    }
+
+    /// No argument of any subcommand may still read a name listed in
+    /// `CONFLICT_PRONE_ENV_NAMES` from the environment.
+    #[test]
+    fn conflict_prone_env_names_are_cleared_in_every_subcommand() {
+        let cmd = cli_command();
+        for sub in cmd.get_subcommands() {
+            for arg in sub.get_arguments() {
+                if let Some(env) = arg.get_env().and_then(|e| e.to_str()) {
+                    assert!(
+                        !CONFLICT_PRONE_ENV_NAMES.contains(&env),
+                        "{} --{}: still reads `{env}` from the environment",
+                        sub.get_name(),
+                        arg.get_id()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Until the pins carry the upstream removal, every listed name matches
+    /// an env-backed arg in the unmodified tree — which proves the pass is
+    /// what clears them. After the pins move, none match and the pass is a
+    /// guard only. A mix means the list has drifted from upstream.
+    #[test]
+    fn conflict_prone_env_names_match_upstream_all_or_none() {
+        let raw = Cli::command();
+        let upstream: std::collections::HashSet<String> = raw
+            .get_subcommands()
+            .flat_map(|s| s.get_arguments())
+            .filter_map(|a| a.get_env().and_then(|e| e.to_str()).map(str::to_string))
+            .collect();
+        let present: Vec<&str> = CONFLICT_PRONE_ENV_NAMES
+            .iter()
+            .copied()
+            .filter(|n| upstream.contains(*n))
+            .collect();
+        assert!(
+            present.is_empty() || present.len() == CONFLICT_PRONE_ENV_NAMES.len(),
+            "only some listed names are upstream env var names: {present:?}"
+        );
+        assert!(
+            CONFLICT_PRONE_ENV_NAMES.windows(2).all(|w| w[0] < w[1]),
+            "CONFLICT_PRONE_ENV_NAMES must be sorted and unique"
+        );
+    }
+
+    /// Clearing an env source must not move a positional: clap numbers
+    /// positionals by list order, so a reordered `<POLICY>` would swap
+    /// places with a neighbour. Compare against the unmodified tree,
+    /// leaving out the hidden `[SHELL]` (deliberately moved last).
+    #[test]
+    fn clearing_env_keeps_positional_order() {
+        fn positionals(cmd: &clap::Command) -> Vec<String> {
+            cmd.get_arguments()
+                .filter(|a| a.get_long().is_none() && a.get_short().is_none())
+                .map(|a| a.get_id().to_string())
+                .collect()
+        }
+        let raw = Cli::command();
+        let built = cli_command();
+        for sub in built.get_subcommands() {
+            let raw_sub = raw.find_subcommand(sub.get_name()).unwrap();
+            let got: Vec<String> = positionals(sub)
+                .into_iter()
+                .filter(|id| id != "auto_complete_shell")
+                .collect();
+            assert_eq!(
+                got,
+                positionals(raw_sub),
+                "{}: positional order changed",
+                sub.get_name()
+            );
+        }
+    }
+
+    /// The names that are specific enough to keep must stay env-backed: the
+    /// pass must not strip more than the list.
+    #[test]
+    fn specific_env_names_stay_env_backed() {
+        let cmd = cli_command();
+        for (sub_name, env) in [
+            ("sync", "SOURCE_REGION"),
+            ("sync", "TARGET_ENDPOINT_URL"),
+            ("sync", "DELETE_EXCLUDED"),
+            ("sync", "WORKER_SIZE"),
+            ("cp", "STORAGE_CLASS"),
+            ("ls", "MAX_KEYS"),
+            ("cp", "MULTIPART_CHUNKSIZE"),
+            ("clean", "FILTER_INCLUDE_REGEX"),
+            ("ls", "AWS_CONFIG_FILE"),
+        ] {
+            let sub = cmd.find_subcommand(sub_name).unwrap();
+            assert!(
+                sub.get_arguments()
+                    .any(|a| a.get_env().and_then(|e| e.to_str()) == Some(env)),
+                "{sub_name}: `{env}` is no longer env-backed"
+            );
+        }
     }
 }
