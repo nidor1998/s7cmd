@@ -945,3 +945,70 @@ fn query_or_fragment_directly_after_bucket_name_exits_2() {
         );
     }
 }
+
+// ---- generic env var names must not feed options ----
+//
+// The upstream args structs give every option an un-prefixed env var named
+// after the flag (`--delete` -> DELETE, `--force` -> FORCE, `--dry-run` ->
+// DRY_RUN). s7cmd clears the env source of the generic names (see
+// `cli::CONFLICT_PRONE_ENV_NAMES`, the same set s3sync, s3util-rs, s3rm-rs
+// and s3ls-rs removed), so an unrelated exported variable can no longer
+// change what a command does.
+
+#[test]
+fn generic_env_names_are_not_read_by_cp() {
+    // Each value is invalid for the option of the same name, so clap would
+    // exit 2 if it still read the variable. `--dry-run` stops before any
+    // AWS call.
+    let (code, _stdout, stderr) = run(s7cmd_cmd()
+        .args([
+            "cp",
+            "--dry-run",
+            "s3://nonexistent-bucket-for-s7cmd-env-tests/src",
+            "s3://nonexistent-bucket-for-s7cmd-env-tests/dst",
+        ])
+        .env("ACL", "not-an-acl")
+        .env("SSE", "not-an-sse")
+        .env("EXPIRES", "not-a-timestamp")
+        .env("METADATA", "not-metadata")
+        .env("TAGGING", "not=valid=tagging&&")
+        .env("IF_NONE_MATCH", "not-a-bool"));
+    assert_eq!(
+        code,
+        Some(0),
+        "cp must ignore generic env var names; stderr={stderr}"
+    );
+    assert!(stderr.contains("[dry-run]"), "stderr={stderr}");
+}
+
+#[test]
+fn generic_env_names_are_not_listed_in_help() {
+    for (sub, cleared, kept) in [
+        (
+            "sync",
+            &["DELETE", "DRY_RUN", "CONTENT_TYPE", "IF_MATCH"][..],
+            "DELETE_EXCLUDED",
+        ),
+        (
+            "clean",
+            &["FORCE", "DRY_RUN", "BATCH_SIZE"][..],
+            "MAX_DELETE",
+        ),
+        ("ls", &["RECURSIVE", "JSON", "SORT"][..], "SHOW_ETAG"),
+        ("restore", &["DAYS", "TIER", "DRY_RUN"][..], "TARGET_REGION"),
+        ("presign", &["EXPIRES_IN"][..], "TARGET_REGION"),
+    ] {
+        let (code, stdout, stderr) = run(s7cmd_cmd().args([sub, "--help"]));
+        assert_eq!(code, Some(0), "{sub} --help failed; stderr={stderr}");
+        for name in cleared {
+            assert!(
+                !stdout.contains(&format!("[env: {name}=")),
+                "{sub} --help still lists env var {name}"
+            );
+        }
+        assert!(
+            stdout.contains(&format!("[env: {kept}=")),
+            "{sub} --help must still list env var {kept}"
+        );
+    }
+}
