@@ -15,7 +15,7 @@ mod redact;
 pub mod summary;
 pub mod validate;
 
-use crate::cli::{BatchRunArgs, Cli, cli_command};
+use crate::cli::{BatchRunArgs, Cli, cli_command, rewrite_express_onezone_access_point_arns};
 use executor::{DispatchFn, ExecutorOptions, Interrupt, PreparedLine, resolve_workers};
 
 /// Parse one batch-run line's argv into a `Cli`, using the same
@@ -32,7 +32,12 @@ use executor::{DispatchFn, ExecutorOptions, Interrupt, PreparedLine, resolve_wor
 /// Direct `Cli::try_parse_from` would skip that mutation and reintroduce
 /// the panic. All batch-run line parsing should go through this helper.
 fn parse_line_argv(argv: &[String]) -> clap::error::Result<Cli> {
-    let matches = cli_command().try_get_matches_from(argv)?;
+    // Same rewrite as `main.rs`: an access point for directory buckets
+    // given as an ARN is passed on as the access point name.
+    let matches = match rewrite_express_onezone_access_point_arns(argv) {
+        Some(argv) => cli_command().try_get_matches_from(argv)?,
+        None => cli_command().try_get_matches_from(argv)?,
+    };
     Cli::from_arg_matches(&matches)
 }
 

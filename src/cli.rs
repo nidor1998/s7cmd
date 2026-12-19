@@ -519,6 +519,152 @@ pub fn subcommand_for_error(name: &str) -> clap::Command {
     }
 }
 
+/// Name suffix of an access point for directory buckets (S3 Express One
+/// Zone).
+const EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX: &str = "--xa-s3";
+
+/// Ids of the positionals that take an `s3://` path in the upstream args
+/// structs (`sync`, `cp`, `mv`, `rename`: both; every other subcommand:
+/// `target`).
+const PATH_POSITIONAL_IDS: [&str; 2] = ["source", "target"];
+
+/// Rewrite the ARN of an access point for directory buckets, e.g.
+/// `s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3/prefix`,
+/// to the path of the access point name: `s3://name--use1-az4--xa-s3/prefix`.
+/// `None` for anything else.
+///
+/// The AWS SDK rejects this ARN as a bucket name ("S3Express bucket name is
+/// not a valid virtual hostable name") but accepts the access point name, so
+/// the name is what every subcommand must hand to the SDK. The region and
+/// account ID of the ARN are not used: the region comes from the usual
+/// configuration.
+///
+/// Accepts exactly what s3sync accepts
+/// (`^s3://arn:aws[a-z-]*:s3express:[^:/]+:[^:/]+:accesspoint/([^/]+--xa-s3)(/(?s:.*))?$`),
+/// so `s7cmd sync` and the other subcommands agree. Everything after the
+/// name is kept byte for byte: any UTF-8 string is a valid S3 key.
+fn express_onezone_access_point_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("s3://arn:aws")?;
+    let (partition_suffix, rest) = rest.split_once(':')?;
+    if !partition_suffix
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c == '-')
+    {
+        return None;
+    }
+    let rest = rest.strip_prefix("s3express:")?;
+    let (region, rest) = rest.split_once(':')?;
+    let (account_id, rest) = rest.split_once(':')?;
+    if region.is_empty()
+        || region.contains('/')
+        || account_id.is_empty()
+        || account_id.contains('/')
+    {
+        return None;
+    }
+    let rest = rest.strip_prefix("accesspoint/")?;
+    let (name, prefix) = match rest.split_once('/') {
+        Some((name, prefix)) => (name, Some(prefix)),
+        None => (rest, None),
+    };
+    if name.len() <= EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX.len()
+        || !name.ends_with(EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX)
+    {
+        return None;
+    }
+    Some(match prefix {
+        Some(prefix) => format!("s3://{name}/{prefix}"),
+        None => format!("s3://{name}"),
+    })
+}
+
+/// Return `argv` with every source/target path that is the ARN of an access
+/// point for directory buckets rewritten to the access point name (see
+/// [`express_onezone_access_point_path`]), or `None` when there is nothing
+/// to rewrite. Both `main` and `batch-run` pass their argv through this
+/// before the real parse.
+///
+/// s3sync accepts this ARN itself after 1.65.0 (unreleased); s3util-rs,
+/// s3rm-rs and s3ls-rs do not, and their path parsers cannot be wrapped
+/// (clap's `ValueParser` cannot be called from outside clap, and the
+/// libraries do not all export their check functions). So the rewrite
+/// happens on argv, and clap decides which tokens are paths: a first parse
+/// whose path positionals accept any string finds the source/target values,
+/// and only tokens equal to one of them are rewritten. An ARN-shaped value
+/// of another option (`--metadata`, a filter regex, ...) is left alone.
+///
+/// The first parse ignores usage errors (`ignore_errors`), so a mistake
+/// elsewhere on the command line (a missing required option, an unknown
+/// flag) is reported by the real parse as what it is, not as an invalid
+/// path. With `--help` there is nothing to rewrite.
+#[allow(dead_code)] // used from main.rs / batch_run; cli_routing test includes this file directly
+pub fn rewrite_express_onezone_access_point_arns<T>(argv: &[T]) -> Option<Vec<std::ffi::OsString>>
+where
+    T: AsRef<std::ffi::OsStr>,
+{
+    // Fast path: batch-run calls this once per script line.
+    if !argv.iter().any(|token| {
+        token
+            .as_ref()
+            .to_str()
+            .is_some_and(|token| express_onezone_access_point_path(token).is_some())
+    }) {
+        return None;
+    }
+
+    // The same tree as the real parse, except that the path positionals
+    // accept any string.
+    static LENIENT: LazyLock<clap::Command> = LazyLock::new(|| {
+        let mut cmd = cli_command().ignore_errors(true);
+        let names: Vec<String> = cmd
+            .get_subcommands()
+            .map(|s| s.get_name().to_string())
+            .collect();
+        for name in names {
+            cmd = cmd.mut_subcommand(name, |sub| {
+                sub.mut_args(|a| {
+                    if a.is_positional() && PATH_POSITIONAL_IDS.contains(&a.get_id().as_str()) {
+                        a.value_parser(clap::builder::ValueParser::string())
+                    } else {
+                        a
+                    }
+                })
+            });
+        }
+        cmd
+    });
+
+    let matches = LENIENT
+        .clone()
+        .try_get_matches_from(argv.iter().map(AsRef::as_ref))
+        .ok()?;
+    let (_, sub_matches) = matches.subcommand()?;
+    let paths: Vec<&std::ffi::OsStr> = PATH_POSITIONAL_IDS
+        .iter()
+        .filter_map(|id| sub_matches.try_get_raw(id).ok().flatten())
+        .flatten()
+        .collect();
+
+    let mut rewritten_any = false;
+    let rewritten = argv
+        .iter()
+        .enumerate()
+        .map(|(i, token)| {
+            let token = token.as_ref();
+            // argv[0] is the binary name, never a path.
+            if i > 0
+                && paths.contains(&token)
+                && let Some(path) = token.to_str().and_then(express_onezone_access_point_path)
+            {
+                rewritten_any = true;
+                return path.into();
+            }
+            token.to_os_string()
+        })
+        .collect();
+    rewritten_any.then_some(rewritten)
+}
+
 /// Environment variable names that s7cmd does not read, although the
 /// pinned upstream args structs declare them with clap's `env` attribute.
 ///
@@ -924,6 +1070,244 @@ mod tests {
                 sub.get_name()
             );
         }
+    }
+
+    const EXPRESS_AP_ARN: &str =
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3";
+
+    /// Same table as s3sync's `parse_express_onezone_access_point_arn`: the
+    /// access point name becomes the bucket and everything after it is kept.
+    #[test]
+    fn express_access_point_arn_becomes_the_access_point_name() {
+        for (suffix, expected) in [
+            ("", "s3://name--use1-az4--xa-s3"),
+            ("/", "s3://name--use1-az4--xa-s3/"),
+            ("//", "s3://name--use1-az4--xa-s3//"),
+            ("/my_key", "s3://name--use1-az4--xa-s3/my_key"),
+            ("/dir1/dir2/", "s3://name--use1-az4--xa-s3/dir1/dir2/"),
+            (
+                "/dir1/--xa-s3/key?x#y",
+                "s3://name--use1-az4--xa-s3/dir1/--xa-s3/key?x#y",
+            ),
+            ("/dir1\nfile", "s3://name--use1-az4--xa-s3/dir1\nfile"),
+            ("/\n", "s3://name--use1-az4--xa-s3/\n"),
+        ] {
+            assert_eq!(
+                express_onezone_access_point_path(&format!("{EXPRESS_AP_ARN}{suffix}")).as_deref(),
+                Some(expected),
+                "suffix {suffix:?}"
+            );
+        }
+
+        assert_eq!(
+            express_onezone_access_point_path(
+                "s3://arn:aws-cn:s3express:cn-north-1:111111111111:accesspoint/name--cnn1-az1--xa-s3/key"
+            )
+            .as_deref(),
+            Some("s3://name--cnn1-az1--xa-s3/key")
+        );
+    }
+
+    #[test]
+    fn other_paths_are_not_express_access_point_arns() {
+        for path in [
+            "s3://bucket/key",
+            "s3://name--use1-az4--xa-s3/key",
+            "s3://arn:aws",
+            // The name does not end with "--xa-s3".
+            "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name",
+            "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--x-s3",
+            "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--xa-s3s/key",
+            // Nothing before the suffix, or no name at all.
+            "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/--xa-s3",
+            "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint//name--xa-s3",
+            // Not an access point, not s3express, or a malformed ARN.
+            "s3://arn:aws:s3express:us-east-1:111111111111:bucket/name--use1-az4--xa-s3",
+            "s3://arn:aws:s3:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+            "s3://arn:aws:s3express::111111111111:accesspoint/name--use1-az4--xa-s3",
+            "s3://arn:aws:s3express:us-east-1::accesspoint/name--use1-az4--xa-s3",
+            "s3://arn:aws:s3express:us-east-1:accesspoint/name--use1-az4--xa-s3",
+            "s3://arn:aws:s3express:us/east:111111111111:accesspoint/name--use1-az4--xa-s3",
+            "s3://arn:AWS:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+            // Without the scheme, or with another spelling of it.
+            "arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+            "S3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+        ] {
+            assert_eq!(express_onezone_access_point_path(path), None, "{path}");
+        }
+    }
+
+    fn rewrite(argv: &[&str]) -> Option<Vec<String>> {
+        rewrite_express_onezone_access_point_arns(argv).map(|argv| {
+            argv.into_iter()
+                .map(|token| token.into_string().unwrap())
+                .collect()
+        })
+    }
+
+    /// Every subcommand that takes a path gets the rewrite, and the
+    /// rewritten argv passes the real parse. Subcommands with a further
+    /// positional (a policy file, a status, ...) are covered by the ones
+    /// listed in `rewrite_reaches_subcommands_with_other_positionals`.
+    #[test]
+    fn express_access_point_arn_is_rewritten_in_every_subcommand() {
+        let cmd = cli_command();
+        let mut covered = 0;
+        for sub in cmd.get_subcommands() {
+            let positionals: Vec<&str> = sub
+                .get_arguments()
+                .filter(|a| a.is_positional() && a.get_id() != "auto_complete_shell")
+                .map(|a| a.get_id().as_str())
+                .collect();
+            if sub.get_name() == "batch-run" {
+                continue;
+            }
+            assert!(
+                positionals.contains(&"target"),
+                "{}: no `target` positional; PATH_POSITIONAL_IDS is out of date",
+                sub.get_name()
+            );
+            if positionals
+                .iter()
+                .any(|id| !PATH_POSITIONAL_IDS.contains(id))
+            {
+                continue;
+            }
+
+            let arn = format!("{EXPRESS_AP_ARN}/dir/key");
+            let mut argv = vec!["s7cmd", sub.get_name()];
+            argv.extend(positionals.iter().map(|_| arn.as_str()));
+            let rewritten =
+                rewrite(&argv).unwrap_or_else(|| panic!("{}: not rewritten", sub.get_name()));
+            let mut expected = vec!["s7cmd", sub.get_name()];
+            expected.extend(
+                positionals
+                    .iter()
+                    .map(|_| "s3://name--use1-az4--xa-s3/dir/key"),
+            );
+            assert_eq!(rewritten, expected, "{}", sub.get_name());
+
+            // Without the rewrite the pinned parsers reject the ARN or
+            // split it at the first '/'.
+            if let Err(e) = cli_command().try_get_matches_from(&rewritten) {
+                // Bucket-level subcommands reject a key; the path itself parsed.
+                assert_ne!(
+                    e.kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{}: {e}",
+                    sub.get_name()
+                );
+            }
+            covered += 1;
+        }
+        assert!(covered >= 20, "only {covered} subcommands were checked");
+    }
+
+    #[test]
+    fn rewrite_reaches_subcommands_with_other_positionals() {
+        assert_eq!(
+            rewrite(&["s7cmd", "put-bucket-policy", EXPRESS_AP_ARN, "policy.json"]).unwrap(),
+            [
+                "s7cmd",
+                "put-bucket-policy",
+                "s3://name--use1-az4--xa-s3",
+                "policy.json"
+            ]
+        );
+    }
+
+    /// A usage error elsewhere must not hide the rewrite: the real parse
+    /// then reports that error, not "invalid path" for a supported ARN.
+    #[test]
+    fn rewrite_survives_unrelated_usage_errors() {
+        let rewritten = ["s7cmd", "put-object-tagging", "s3://name--use1-az4--xa-s3"];
+        // `--tagging` is required.
+        let argv = rewrite(&["s7cmd", "put-object-tagging", EXPRESS_AP_ARN]).unwrap();
+        assert_eq!(argv, rewritten);
+        let err = cli_command().try_get_matches_from(&argv).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{err}"
+        );
+
+        let argv = rewrite(&["s7cmd", "ls", EXPRESS_AP_ARN, "--no-such-option"]).unwrap();
+        let err = cli_command().try_get_matches_from(&argv).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
+    }
+
+    /// Options, their position and the other path are untouched.
+    #[test]
+    fn rewrite_changes_only_the_arn_tokens() {
+        let arn = format!("{EXPRESS_AP_ARN}/dir/");
+        assert_eq!(
+            rewrite(&[
+                "s7cmd",
+                "sync",
+                "--dry-run",
+                "--target-region",
+                "us-east-1",
+                "/local/dir/",
+                &arn,
+                "--delete",
+            ])
+            .unwrap(),
+            [
+                "s7cmd",
+                "sync",
+                "--dry-run",
+                "--target-region",
+                "us-east-1",
+                "/local/dir/",
+                "s3://name--use1-az4--xa-s3/dir/",
+                "--delete",
+            ]
+        );
+        assert_eq!(
+            rewrite(&["s7cmd", "cp", "--", &arn, "-"]).unwrap(),
+            ["s7cmd", "cp", "--", "s3://name--use1-az4--xa-s3/dir/", "-"]
+        );
+    }
+
+    /// Only source/target paths are rewritten: the same text as the value
+    /// of another option stays as typed.
+    #[test]
+    fn arn_shaped_option_value_is_not_rewritten() {
+        assert_eq!(
+            rewrite(&[
+                "s7cmd",
+                "sync",
+                "--filter-include-regex",
+                EXPRESS_AP_ARN,
+                "s3://bucket/",
+                "/local/dir/",
+            ]),
+            None
+        );
+        assert_eq!(
+            rewrite(&[
+                "s7cmd",
+                "cp",
+                &format!("--content-type={EXPRESS_AP_ARN}"),
+                "/local/file",
+                "s3://bucket/key",
+            ]),
+            None
+        );
+    }
+
+    /// Nothing to rewrite: argv goes to the real parse unchanged.
+    #[test]
+    fn rewrite_returns_none_when_there_is_nothing_to_do() {
+        assert_eq!(rewrite(&["s7cmd", "ls", "s3://bucket/"]), None);
+        assert_eq!(
+            rewrite(&["s7cmd", "ls", "s3://name--use1-az4--xa-s3/"]),
+            None
+        );
+        assert_eq!(rewrite(&["s7cmd", "ls", EXPRESS_AP_ARN, "--help"]), None);
+        assert_eq!(rewrite(&["s7cmd", "no-such-command", EXPRESS_AP_ARN]), None);
+        assert_eq!(rewrite(&[EXPRESS_AP_ARN]), None);
+        assert_eq!(rewrite(&[] as &[&str]), None);
     }
 
     /// The names that are specific enough to keep must stay env-backed: the
