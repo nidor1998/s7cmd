@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- An access point for directory buckets (Amazon S3 Express One Zone) can be specified by its ARN in every subcommand
+  except `rename`, and in `batch-run` scripts
+  (e.g. `s3://arn:aws:s3express:ap-northeast-1:000000000000:accesspoint/my-access-point--apne1-az4--xa-s3/prefix`).
+  Such a path was rejected as invalid (`ls` and `clean` sent a wrong bucket name). Only the access point name of the
+  ARN is used; the region is taken from the usual configuration.
+
 ### Changed
 
 - [Breaking change] The following options are no longer read from environment variables, matching the same change in

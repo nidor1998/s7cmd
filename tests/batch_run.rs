@@ -366,6 +366,36 @@ fn batch_run_reads_from_file_in_streaming_mode() {
 
 // ---- --check-format coverage ----
 
+/// A script line may give an access point for directory buckets as an
+/// ARN: it is rewritten to the access point name like a top-level argument,
+/// so the line parses in every subcommand family.
+#[test]
+fn batch_run_accepts_express_access_point_arn() {
+    const ARN: &str =
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("script.txt");
+    let mut f = std::fs::File::create(&path).unwrap();
+    writeln!(f, "sync {ARN}/dir/ s3://b1/dir/").unwrap();
+    writeln!(f, "cp {ARN}/key s3://b1/key").unwrap();
+    writeln!(f, "ls {ARN}/dir/").unwrap();
+    writeln!(f, "clean --force {ARN}/dir/").unwrap();
+    writeln!(f, "head-object {ARN}/key").unwrap();
+    drop(f);
+
+    Command::cargo_bin("s7cmd")
+        .unwrap()
+        .args([
+            "batch-run",
+            "--check-format",
+            "--disable-color-tracing",
+            path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("batch-run format OK"));
+}
+
 /// A clean script reports "format OK (<path>)" at info level
 /// (verbosity bumped to info by --check-format itself), exits 0,
 /// and runs no commands — the absence of a `[dry-run]` line confirms

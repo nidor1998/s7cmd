@@ -641,6 +641,23 @@ library. For details on flags, semantics, and exit codes, refer to:
 Each of these projects (except `batch-run`) also ships its own
 standalone binary, which can be used independently of s7cmd.
 
+**Access points for directory buckets.** An
+[access point for directory buckets](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-points-directory-buckets.html)
+(Amazon S3 Express One Zone) can be given by its name, which ends with
+`--xa-s3`, or by its ARN, in every subcommand except `rename` and in
+`batch-run` scripts:
+
+```bash
+s7cmd ls s3://access-point-name--apne1-az4--xa-s3/prefix/
+s7cmd ls s3://arn:aws:s3express:ap-northeast-1:000000000000:accesspoint/access-point-name--apne1-az4--xa-s3/prefix/
+```
+
+s7cmd uses only the access point name of the ARN, so specify the region
+as usual (e.g. `--target-region`).
+
+`rename` accepts only a directory bucket name (ending with `--x-s3`) and
+rejects an access point, whether given by name or by ARN.
+
 **`mv` self-move check.** `mv` copies and then deletes the source, so
 it refuses to move an object onto itself. When the arguments alone
 cannot show that source and target are different objects — the same

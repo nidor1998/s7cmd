@@ -72,7 +72,11 @@ fn main() -> ExitCode {
 }
 
 async fn run() -> ExitCode {
-    let matches = cli_command().get_matches();
+    // An access point for directory buckets given as an ARN is passed on as
+    // the access point name, which is what the AWS SDK accepts.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let argv = cli::rewrite_express_onezone_access_point_arns(&argv).unwrap_or(argv);
+    let matches = cli_command().get_matches_from(argv);
     let cli_args = match Cli::from_arg_matches(&matches) {
         Ok(c) => c,
         // Errors raised by `FromArgMatches` (e.g. `s7cmd sync` with no

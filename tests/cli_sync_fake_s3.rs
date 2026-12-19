@@ -687,6 +687,59 @@ fn source_prefix_is_listed_exactly_as_given() {
     );
 }
 
+/// An access point for directory buckets given as an ARN is sent to S3 as
+/// the access point name (the AWS SDK rejects the ARN as a bucket name),
+/// with the prefix unchanged. `ls` is checked next to `sync`: s3sync
+/// accepts this ARN itself after 1.65.0, s3ls-rs does not.
+#[test]
+fn express_access_point_arn_is_sent_as_the_access_point_name() {
+    const ARN: &str =
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/fake-ap--use1-az4--xa-s3";
+    let fake =
+        FakeS3::serve(Fixture::default().bucket("fake-ap--use1-az4--xa-s3", FakeBucket::default()));
+    let local_dir = tempfile::tempdir().unwrap();
+
+    let mut sync_args = strings(&["--dry-run"]);
+    sync_args.extend(client_args("source", &fake.endpoint));
+    sync_args.push(format!("{ARN}/dir/data#old/"));
+    sync_args.push(dir_arg(local_dir.path()));
+
+    let mut ls_args = strings(&["ls", "--aws-max-attempts", "1"]);
+    ls_args.extend(client_args("target", &fake.endpoint));
+    ls_args.push(format!("{ARN}/dir/data#old/"));
+
+    for (name, args) in [
+        ("sync", [strings(&["sync"]), sync_args].concat()),
+        ("ls", ls_args),
+    ] {
+        let before = fake.count("GET", Operation::ListObjectsV2);
+        let mut cmd = s7cmd_cmd_clean_env();
+        // A directory bucket endpoint signs with a CreateSession token by
+        // default; the fake endpoint has no session API.
+        cmd.env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_S3_DISABLE_EXPRESS_SESSION_AUTH", "true")
+            .args(args);
+        let (code, stdout, stderr) = run(&mut cmd);
+        assert_eq!(
+            code,
+            Some(0),
+            "{name}: the ARN must be accepted; stdout={stdout}\nstderr={stderr}\nrequests:\n{}",
+            fake.request_log()
+        );
+
+        let listings = fake.requests_of("GET", Operation::ListObjectsV2);
+        assert!(listings.len() > before, "{name}: no ListObjectsV2 request");
+        let listing = listings.last().unwrap();
+        assert_eq!(listing.path(), "/fake-ap--use1-az4--xa-s3/", "{name}");
+        assert_eq!(
+            listing.query("prefix").as_deref(),
+            Some("dir/data#old/"),
+            "{name}: request: {}",
+            listing.target
+        );
+    }
+}
+
 /// The prefix of the target path must be the literal start of every
 /// uploaded key.
 #[test]
