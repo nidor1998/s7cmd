@@ -139,6 +139,30 @@ fn rename_on_general_purpose_bucket_prints_newline_terminated_error() {
 }
 
 #[test]
+fn rename_on_express_access_point_is_rejected() {
+    // rename accepts only a directory bucket name ("--x-s3"). An access
+    // point for directory buckets ("--xa-s3") is rejected whether given by
+    // name or by ARN (the ARN is rewritten to the name before validation).
+    // The README documents rename as the one subcommand without access
+    // point support; revisit both if this starts to pass.
+    const NAME: &str = "s3://name--use1-az4--xa-s3";
+    const ARN: &str =
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3";
+    for base in [NAME, ARN] {
+        let (source, target) = (format!("{base}/a"), format!("{base}/b"));
+        for args in [
+            vec!["rename", &source, &target],
+            vec!["rename", "--dry-run", &source, &target],
+        ] {
+            assert_validation_error_ends_with_one_newline(
+                &args,
+                "bucket name must end with --x-s3",
+            );
+        }
+    }
+}
+
+#[test]
 fn sync_missing_local_source_prints_newline_terminated_error() {
     // A nonexistent local source fails s3sync Config::try_from before
     // any S3 call.
