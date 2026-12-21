@@ -11,7 +11,9 @@
 //!   `--target-endpoint-url`;
 //! - `s3.addressing_style = path` becomes `--source-force-path-style` /
 //!   `--target-force-path-style`. This one is read from the selected profile,
-//!   otherwise from the profile the AWS SDK uses (`AWS_PROFILE` or `default`).
+//!   otherwise from the profile the AWS SDK uses (`AWS_PROFILE` or `default`)
+//!   in the SDK's default files: `--aws-config-file` /
+//!   `--aws-shared-credentials-file` apply only with a selected profile.
 //!   It is ignored with `--source-accelerate` / `--target-accelerate` and for
 //!   a bucket given as an ARN, where path-style addressing cannot be used.
 //!
@@ -113,6 +115,14 @@ fn profile_options(matches: &clap::ArgMatches, env: &Env) -> Vec<OsString> {
         };
 
         let profile = option_value(&format!("{side}-profile")).and_then(OsStr::to_str);
+        // The custom file locations apply only with a selected profile, as
+        // in the SDK config of the libraries: without one the SDK reads its
+        // default locations, and so the addressing style must not come from
+        // a different file than the endpoint URL and the region.
+        let (config_file, credentials_file) = match profile {
+            Some(_) => (config_file, credentials_file),
+            None => (None, None),
+        };
         let settings = load_profile_settings(profile, config_file, credentials_file, env);
 
         // `s3.addressing_style` is a preference shared by every command that
@@ -187,8 +197,9 @@ struct ProfileSettings {
 
 /// Read the settings from the profile `profile`, or from the profile the AWS
 /// SDK uses when `None`. The files are the ones the libraries read:
-/// `--aws-config-file` / `--aws-shared-credentials-file` when given,
-/// otherwise the SDK defaults.
+/// `--aws-config-file` / `--aws-shared-credentials-file` when given (the
+/// caller gives them only with a selected profile), otherwise the SDK
+/// defaults.
 ///
 /// A config file that is missing, unreadable or invalid gives no settings;
 /// the SDK reports it when it matters.
@@ -341,6 +352,17 @@ endpoint_url = not-a-url
 
     fn no_env() -> Env {
         Env::from_slice(&[])
+    }
+
+    /// An environment whose default file locations are the test files, as
+    /// `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE` set them.
+    fn env_with_default_files(files: &Files, vars: &[(&str, &str)]) -> Env {
+        let mut all = vec![
+            ("AWS_CONFIG_FILE", files.config.as_str()),
+            ("AWS_SHARED_CREDENTIALS_FILE", files.credentials.as_str()),
+        ];
+        all.extend_from_slice(vars);
+        Env::from_slice(&all)
     }
 
     fn settings(files: &Files, profile: Option<&str>, env: &Env) -> ProfileSettings {
@@ -747,17 +769,47 @@ endpoint_url = not-a-url
             [] as [&str; 0]
         );
         assert_eq!(
-            options(&files, &["ls", "s3://bucket/"], &no_env()),
+            options(
+                &files,
+                &["ls", "s3://bucket/"],
+                &env_with_default_files(&files, &[])
+            ),
             [] as [&str; 0]
         );
     }
 
     /// `s3.addressing_style = path` applies without a profile option as
-    /// well, e.g. with access keys.
+    /// well, e.g. with access keys. It is then read from the SDK's default
+    /// file locations.
     #[test]
     fn path_style_of_the_sdk_profile_applies_without_a_profile_option() {
         let files = files();
-        let env = Env::from_slice(&[("AWS_PROFILE", "minio")]);
+        let other_files = files_with("");
+        let env = env_with_default_files(&files, &[("AWS_PROFILE", "minio")]);
+        assert_eq!(
+            options(
+                &other_files,
+                &[
+                    "ls",
+                    "--target-access-key",
+                    "key",
+                    "--target-secret-access-key",
+                    "secret",
+                    "s3://bucket/"
+                ],
+                &env
+            ),
+            ["--target-force-path-style"]
+        );
+    }
+
+    /// `--aws-config-file` / `--aws-shared-credentials-file` apply only with
+    /// a selected profile, as in the SDK config of the libraries (s3sync).
+    #[test]
+    fn custom_files_are_not_read_without_a_profile_option() {
+        let files = files();
+        let default_files = files_with("");
+        let env = env_with_default_files(&default_files, &[("AWS_PROFILE", "minio")]);
         assert_eq!(
             options(
                 &files,
@@ -771,7 +823,7 @@ endpoint_url = not-a-url
                 ],
                 &env
             ),
-            ["--target-force-path-style"]
+            [] as [&str; 0]
         );
     }
 
