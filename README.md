@@ -141,9 +141,10 @@ supports post-transfer verification with the
   compared with the checksum in the source or target.
 - In the case of S3 to S3, s7cmd simply compares the ETags calculated
   by S3.
-- Optionally, s7cmd can also calculate and compare additional checksums
-  (SHA256/SHA1/CRC32/CRC32C/CRC64NVME/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64)
-  for each object.
+- With Amazon S3, s7cmd also uses an additional checksum (CRC64NVME) by
+  default. Another algorithm
+  (SHA256/SHA1/CRC32/CRC32C/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64) can
+  be selected instead.
 
 For example, a sync with an additional SHA256 checksum reports the
 verification result in its summary line:
@@ -158,18 +159,22 @@ means that all objects have been transferred and ETag (MD5 or
 equivalent) and additional checksum (SHA256 in this case) have been
 verified successfully.
 
-Note that when a verification fails in `sync`, it is treated as a
-warning rather than an error: the transfer continues, a warning message
-is shown, and the summary counts the object under `warning`. You can
-detect this from the process exit code, which is `3` (exit with
-warning) instead of `0`. `cp` and `mv` report a mismatch as a warning
-(exit code `3`) or as an error (exit code `1`), depending on the
-transfer direction.
+When a verification fails, the result depends on what did not match:
 
-The reason is that a mismatch does not always mean corruption. The
-ETag and composite checksums of a multipart object depend on the
-chunk size used for the multipart upload, so the values can differ
-between source and target even when the data was transferred
+- **`sync`:** a CRC64NVME mismatch is an error, and the sync fails with
+  exit code `1`. The exception is a local source file that was modified
+  during the transfer, which is reported as a warning. Any other mismatch
+  is a warning: the transfer continues, a warning message is shown, the
+  summary counts the object under `warning`, and the exit code is `3`
+  instead of `0`.
+- **`cp` and `mv`:** any mismatch in an upload from local or stdin, and
+  any full-object checksum mismatch, is an error (exit code `1`). Other
+  mismatches are warnings (exit code `3`).
+
+Some mismatches are only warnings because they do not always mean
+corruption. The ETag and composite checksums of a multipart object
+depend on the chunk size used for the multipart upload, so the values
+can differ between source and target even when the data was transferred
 accurately. Full-object checksums such as CRC64NVME are the exception:
 they do not depend on the chunk size.
 
@@ -184,11 +189,32 @@ Two cases are not fully verified by the ETag alone:
   the source part sizes and always verifies, at the cost of more API
   calls and time.
 
-At this time, CRC64NVME is not enabled by default, given the current
-status of additional checksum support in S3-compatible storage. The
-exception is Amazon S3 Express One Zone, which does not support the
-ETag as verification: there, s7cmd verifies with an additional
-checksum (CRC64NVME) by default.
+With Amazon S3, `cp` and `mv` also verify with an additional checksum
+(CRC64NVME, full object) by default, without any option. `sync` does the
+same.
+
+- **Upload (local or stdin to S3):** the object is uploaded with a
+  CRC64NVME checksum, and the value S3 reports is compared with the one
+  calculated from the source.
+- **S3 to S3:** the target is uploaded with a CRC64NVME checksum and
+  compared with the CRC64NVME checksum of the source object.
+- **Download (S3 to local or stdout):** the checksum stored on the source
+  object is compared with the one calculated from the downloaded data.
+
+For objects that are already in S3, this verification depends on the
+checksum they were uploaded with. If the source object has no checksum,
+or its checksum is not CRC64NVME, the default CRC64NVME verification is
+not performed, and no warning is shown. The exception is a download,
+which also verifies a full-object checksum of another algorithm (one
+without a `-N` part-count suffix). The ETag is still verified as
+described above.
+
+This default is turned off by `--disable-default-checksum`, and is not
+used with a custom endpoint, because S3-compatible storage may not
+support CRC64NVME. `--additional-checksum-algorithm` replaces it with
+another algorithm for uploads and S3-to-S3 copies. Amazon S3 Express One
+Zone does not support the ETag as verification and has its own default,
+which is also CRC64NVME.
 
 For details, see
 [Object integrity check detail](https://github.com/nidor1998/s3sync/blob/main/FULL_README.md#object-integrity-check-detail)
