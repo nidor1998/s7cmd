@@ -20,7 +20,8 @@ const EMPTY_LIST_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
       <MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>\
     </ListBucketResult>";
 
-/// AWS config and credentials files with one profile per `(name, endpoint)`.
+/// AWS config and credentials files with one profile per `(name, endpoint)`,
+/// in a directory whose name contains a space.
 struct ProfileFiles {
     _dir: tempfile::TempDir,
     config: String,
@@ -30,6 +31,8 @@ struct ProfileFiles {
 impl ProfileFiles {
     fn new(profiles: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join("profile settings");
+        std::fs::create_dir(&files_dir).unwrap();
         let mut config = String::new();
         let mut credentials = String::new();
         for (name, endpoint_url) in profiles {
@@ -50,8 +53,8 @@ impl ProfileFiles {
                  \n"
             ));
         }
-        let config_path = dir.path().join("config");
-        let credentials_path = dir.path().join("credentials");
+        let config_path = files_dir.join("config");
+        let credentials_path = files_dir.join("credentials");
         std::fs::write(&config_path, config).unwrap();
         std::fs::write(&credentials_path, credentials).unwrap();
         Self {
@@ -195,9 +198,19 @@ fn batch_run_line_uses_endpoint_and_path_style_of_the_profile() {
     let mut cmd = s7cmd_cmd();
     cmd.args(["batch-run", "-"]).stdin(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
+    // The file paths contain a space. Nothing is special inside single quotes
+    // in the batch-run word splitting of any platform.
+    let quoted_args: Vec<String> = files
+        .args()
+        .iter()
+        .map(|arg| {
+            assert!(!arg.contains('\''), "cannot be single-quoted: {arg}");
+            format!("'{arg}'")
+        })
+        .collect();
     let line = format!(
         "head-bucket --target-profile mock {} s3://mock-bucket\n",
-        files.args().join(" ")
+        quoted_args.join(" ")
     );
     child
         .stdin
