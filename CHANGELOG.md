@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (e.g. `s3://arn:aws:s3express:ap-northeast-1:000000000000:accesspoint/my-access-point--apne1-az4--xa-s3/prefix`).
   Such a path was rejected as invalid (`ls` and `clean` sent a wrong bucket name). Only the access point name of the
   ARN is used; the region is taken from the usual configuration.
+- Path-style addressing is now also enabled by `s3.addressing_style = path` in the AWS config file, as the AWS CLI
+  does, so `--source-force-path-style` / `--target-force-path-style` is no longer needed with such a profile. The
+  setting is read from the profile specified by `--source-profile` / `--target-profile`, otherwise from the profile
+  the AWS SDK uses (`AWS_PROFILE` or `default`).
 
 ### Changed
 
@@ -36,6 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       argument of `put-bucket-policy` (`POLICY`)
 
   All other options are still read from their environment variables.
+
+### Fixed
+
+- Fixed `--source-profile` / `--target-profile` being used only for the credentials and the region. `endpoint_url`
+  of the profile, also in the `[services ...]` section the profile refers to, was read from the default profile, so a
+  profile for an S3-compatible storage did not work without `--source-endpoint-url` / `--target-endpoint-url`.
 
 ## [1.11.0] - 2026-12-07
 

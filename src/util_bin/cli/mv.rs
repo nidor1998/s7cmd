@@ -54,7 +54,9 @@ pub(super) enum SelfMoveCheck {
 ///   bucket and key names still name two distinct objects (e.g. migrating
 ///   between two MinIO instances that share a bucket name). Credentials and
 ///   profiles are deliberately NOT compared: two profiles can address the
-///   same object, and the guard must still fire then.
+///   same object, and the guard must still fire then. An endpoint that comes
+///   from the profile is compared, though: `profile_settings` passes it on
+///   as the endpoint option.
 /// - An explicit `--source-version-id` turns the same-key `mv` into "promote
 ///   that version": the copy publishes it as the newest version and the
 ///   delete removes only the copied version, so nothing is destroyed. The

@@ -1155,9 +1155,11 @@ S3-compatible storage (MinIO, Cloudflare R2, Backblaze B2, Wasabi,
 Ceph RGW, DigitalOcean Spaces, IBM COS, and similar) is supported on
 a **best-effort basis**. Such services are generally usable via
 `--endpoint-url` (and `--source-force-path-style` /
-`--target-force-path-style` when path-style addressing is required),
-but they are not part of the official test matrix, so behavior can
-differ between services and change between releases.
+`--target-force-path-style` when path-style addressing is required;
+`endpoint_url` and `s3.addressing_style = path` of the AWS CLI profile
+are honored as well), but they are not part of the official test
+matrix, so behavior can differ between services and change between
+releases.
 
 This is a structural consequence of building on `aws-sdk-rust`, which
 is generated from AWS service models and assumes Amazon S3 semantics
