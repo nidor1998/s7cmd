@@ -30,6 +30,11 @@ shadow-rs = { version = "2", optional = true, default-features = false }
 aws-sdk-s3 = { version = "1.163", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
 aws-config = { version = "1.13", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
 aws-smithy-runtime-api = "1.22"
+# Used by profile_settings to read the AWS profile the way the SDK does.
+# Already transitive deps via aws-config; declared directly so the versions
+# are locked.
+aws-runtime = "1.10"
+aws-types   = "1.7"
 aws-smithy-types       = "1.9"
 
 # CLI / runtime
