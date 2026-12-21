@@ -5,6 +5,7 @@
 //              with the non-exiting `check_state_flag` invoked from
 //              dispatch.rs (a `process::exit(2)` would kill a whole
 //              batch-run instead of failing one line).
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 use anyhow::Result;
 use aws_sdk_s3::types::RequestPaymentConfiguration;
 use tracing::info;
@@ -33,7 +34,7 @@ pub async fn run_put_bucket_request_payment(
     let cfg = RequestPaymentConfiguration::builder()
         .payer(payer.clone())
         .build()?;
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
     if args.dry_run {
         info!(
             bucket = %bucket,

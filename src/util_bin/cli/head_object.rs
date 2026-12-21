@@ -6,6 +6,7 @@
 //              `is_not_found()`, so any 404 is `NotFound` regardless of
 //              whether the bucket or the key is missing).
 //              Report println made pipe-safe (ported from s3util-rs 1.9.2).
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 
 use anyhow::Result;
 
@@ -33,7 +34,7 @@ pub async fn run_head_object(
         .bucket_key()
         .map_err(|e| anyhow::anyhow!("{}", e.trim_end()))?;
 
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
 
     let opts = HeadObjectOpts {
         version_id: args.source_version_id.clone(),

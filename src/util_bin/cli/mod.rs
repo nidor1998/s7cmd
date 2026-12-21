@@ -18,6 +18,10 @@
 //     a local source that is a pipe/FIFO, socket or device, or whose metadata
 //     reports 0 bytes while it returns data when read, is rejected instead of
 //     being uploaded as an empty object (messages name `s7cmd`, not `s3util`).
+// Includes the fix from s3util-rs 1.13.0:
+//   - run_copy_phase_with: a custom endpoint URL known only to the SDK
+//     (AWS_ENDPOINT_URL / AWS_ENDPOINT_URL_S3 or endpoint_url in the profile)
+//     turns the default CRC64NVME checksum off before the transfer starts.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -223,9 +227,14 @@ pub async fn run_copy_phase(config: Config) -> Result<CopyPhase> {
 /// without transferring anything if they must be assumed to be one object.
 /// The check needs the real storages, so `--dry-run` does not perform it.
 pub(super) async fn run_copy_phase_with(
-    config: Config,
+    mut config: Config,
     verify_distinct_objects: bool,
 ) -> Result<CopyPhase> {
+    // Ported from s3util-rs@1.13.0: a custom endpoint URL that is only known
+    // to the SDK (AWS_ENDPOINT_URL or the profile) turns the default
+    // additional checksum off, before anything is built from the config.
+    config.disable_default_checksum_if_custom_endpoint().await;
+
     let cancellation_token = create_pipeline_cancellation_token();
 
     // Determine transfer direction

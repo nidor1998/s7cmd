@@ -4,6 +4,7 @@
 // covers the s3util-rs 1.2.0 --skip-existing branch (target_exists +
 // run_cp short-circuit) — kept rather than stripped because s7cmd is the
 // shipping surface for these branches.
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 
 use anyhow::Result;
 use tracing::error;
@@ -55,7 +56,7 @@ async fn target_exists(config: &Config) -> anyhow::Result<bool> {
             let target_client_config = config.target_client_config.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("internal error: target_client_config missing for s3 target")
             })?;
-            let client = target_client_config.create_client().await;
+            let client = target_client_config.create_client_for_bucket(bucket).await;
             let opts = HeadObjectOpts {
                 version_id: None,
                 sse_c: config.target_sse_c.clone(),
@@ -159,6 +160,11 @@ mod tests {
             // cp/mv. Off by default, matching the upstream test fixture.
             enable_sync_object_annotations: false,
             disable_check_annotation_etag: false,
+            // Added in s3util-rs 1.13.0: default CRC64NVME checksum state.
+            // Off, matching the upstream test fixture.
+            enable_default_checksum: false,
+            additional_checksum_mode_by_default: false,
+            full_object_checksum_by_default: false,
         }
     }
 

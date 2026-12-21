@@ -1,6 +1,7 @@
 // Vendored from s3util-rs@1.1.0
 //   src/bin/s3util/cli/put_bucket_policy.rs
 // Adjustments: no tests stripped; rewrote crate::cli → super
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 
 use anyhow::{Context, Result};
 use tracing::info;
@@ -37,7 +38,7 @@ pub async fn run_put_bucket_policy(
             .with_context(|| format!("reading policy from {policy_arg}"))?
     };
 
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
     if args.dry_run {
         info!(bucket = %bucket, "[dry-run] would put bucket policy.");
         return Ok(());

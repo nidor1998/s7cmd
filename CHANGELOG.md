@@ -5,9 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.12.0] - 2026-12-22
+
+Brings in s3sync 1.66.0, s3util-rs 1.13.0, s3rm-rs 1.9.0 and s3ls-rs 1.5.0: `sync`, `cp` and `mv` now use an
+additional checksum (CRC64NVME) by default, access points for directory buckets are supported, and the AWS profile
+selected by `--source-profile` / `--target-profile` is fully applied. Contains a breaking change: some options are no
+longer read from environment variables.
+
+**Upgrade notes:**
+
+- `sync`, `cp` and `mv` now upload to Amazon S3 with a CRC64NVME checksum and verify it, without any option (see
+  *Changed*). A full object checksum mismatch now fails `sync` (exit code 1) instead of ending with a warning. Turn
+  the default off with `--disable-default-checksum`. It is not used with a custom endpoint (S3-compatible storage).
+- **Breaking:** options such as `--dry-run`, `sync --delete`, `clean --force` and the policy file of
+  `put-bucket-policy` are no longer read from environment variables (`DRY_RUN`, `DELETE`, `FORCE`, `POLICY`, ...).
+  Set them on the command line (see *Changed* for the full list).
 
 ### Added
+
+#### All subcommands
 
 - An access point for directory buckets (Amazon S3 Express One Zone) can be specified by its ARN in every subcommand
   except `rename`, and in `batch-run` scripts
@@ -18,9 +34,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, so `--source-force-path-style` / `--target-force-path-style` is no longer needed with such a profile. The
   setting is read from the profile specified by `--source-profile` / `--target-profile`, otherwise from the profile
   the AWS SDK uses (`AWS_PROFILE` or `default`). It is ignored with `--source-accelerate` / `--target-accelerate`
-  and for a bucket given as an ARN, where path-style addressing cannot be used.
+  and for a bucket given as an ARN, where path-style addressing cannot be used, and also for an access point alias
+  in the subcommands other than `sync`, `clean` and `ls`.
+
+#### sync, cp, mv
+
+- `--disable-default-checksum` turns off the default additional checksum (see *Changed*).
+
+#### ls
+
+- Access point ARNs for general purpose buckets, including Multi-Region Access Points, can be listed
+  (e.g. `s3://arn:aws:s3:ap-northeast-1:000000000000:accesspoint/my-access-point/prefix`). Previously the access
+  point name was taken as part of the prefix and the listing failed. Any other ARN (e.g. `s3://arn:aws:s3:::my-bucket`)
+  is now rejected as an invalid target.
+
+### Security
+
+- Updated `ecdsa` to `v0.17.1` to address [RUSTSEC-2026-0675](https://rustsec.org/advisories/RUSTSEC-2026-0675)
+  (since withdrawn). The flaw affects only P-521 signing; the AWS SDK uses `ecdsa` with P-256 for SigV4a, so s7cmd
+  was not affected.
+
+### Fixed
+
+#### All subcommands
+
+- Fixed `--source-profile` / `--target-profile` being used only for the credentials and the region. `endpoint_url`
+  of the profile, also in the `[services ...]` section the profile refers to, was read from the default profile, so a
+  profile for an S3-compatible storage did not work without `--source-endpoint-url` / `--target-endpoint-url`. The
+  other SDK settings of the profile (e.g. `use_fips_endpoint`, `use_dualstack_endpoint`) now take effect as well.
+- An access point for directory buckets (a name ending in `--xa-s3`) is now handled as S3 Express One Zone in `sync`,
+  `cp`, `mv`, `clean` and `ls`, like a directory bucket (`--x-s3`). Previously it was handled as a general purpose
+  bucket: an upload with `cp` / `mv` failed with "e_tag mismatch", a copy from S3 ended with a warning (exit code 3)
+  and `mv` kept the source, `clean` and `ls` listed in parallel, and `clean --delete-all-versions` called
+  `GetBucketVersioning`, which directory buckets do not support.
+
+#### sync
+
+- An S3 source object overwritten during a multipart transfer, or a local source file that shrank while its checksum
+  was calculated, is now skipped with a warning (an error with `--warn-as-error`) and synced on the next run, instead
+  of failing with a false checksum mismatch.
+
+#### cp, mv
+
+- S3-to-S3 with `--auto-chunksize`, `--enable-additional-checksum` and `--additional-checksum-algorithm` no longer
+  fails with "multipart upload size mismatch" for a single-part source larger than `--multipart-chunksize`.
+- `--server-side-copy` with `--source-request-payer` no longer fails with 403 (Access Denied) when
+  `--target-request-payer` is not given.
+
+#### clean, ls
+
+- With `--target-profile` and only one of `--aws-config-file` and `--aws-shared-credentials-file`, the default
+  location of the other file is now read as well, as in the other subcommands.
+
+#### ls
+
+- Bucket listing no longer sends `MaxBuckets` to a custom endpoint given by `AWS_ENDPOINT_URL` /
+  `AWS_ENDPOINT_URL_S3` or the profile, and now sends it to a custom endpoint served by Amazon S3 (e.g. a VPC
+  interface endpoint). Previously the bucket region and ARN were missing with such an endpoint, and the listing
+  failed for an account with a general purpose bucket quota above 10,000.
 
 ### Changed
+
+- s3sync `v1.65.0 -> v1.66.0`
+- s3util-rs `v1.12.2 -> v1.13.0`
+- s3rm-rs `v1.8.0 -> v1.9.0`
+- s3ls-rs `v1.4.3 -> v1.5.0`
+- aws-sdk-s3 `v1.163.0 -> v1.166.0`
+- Updated other dependencies
+
+#### All subcommands
 
 - [Breaking change] The following options are no longer read from environment variables, matching the same change in
   s3sync, s3util-rs, s3rm-rs and s3ls-rs. Their variable names are too generic: a shell, a CI system or another tool
@@ -42,11 +124,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   All other options are still read from their environment variables.
 
-### Fixed
+#### sync, cp, mv
 
-- Fixed `--source-profile` / `--target-profile` being used only for the credentials and the region. `endpoint_url`
-  of the profile, also in the `[services ...]` section the profile refers to, was read from the default profile, so a
-  profile for an S3-compatible storage did not work without `--source-endpoint-url` / `--target-endpoint-url`.
+- An additional checksum (CRC64NVME, full object checksum) is now used by default with Amazon S3. An upload gets a
+  CRC64NVME checksum and is verified against it; an S3 source object is verified when it has a comparable full object
+  checksum, and one without is transferred without additional verification or warning (so no
+  `s3:GetObjectAttributes` is needed). Not used with `--disable-default-checksum`, with
+  `--additional-checksum-algorithm`, or with a custom endpoint (`--source-endpoint-url` / `--target-endpoint-url`,
+  `AWS_ENDPOINT_URL` / `AWS_ENDPOINT_URL_S3`, or `endpoint_url` in the profile). S3 Express One Zone keeps its own
+  default.
+- `--disable-additional-checksum-verify` no longer requires `--additional-checksum-algorithm`.
+
+#### sync
+
+- A full object checksum (CRC64NVME) mismatch now fails the sync with an error instead of a warning. A local source
+  file modified during the transfer is reported with a warning instead (an error with `--warn-as-error`); its uploaded
+  object does not match the source and needs a re-sync.
+- With `--server-side-copy`, an object below the multipart threshold is now copied with `x-amz-copy-source-if-match`,
+  like the parts of a multipart copy, so a source overwritten in between is skipped with a warning and synced on the
+  next run. `--disable-multipart-source-if-match` turns this off, and the skip warning now mentions it.
+
+#### cp, mv
+
+- A checksum mismatch of a local source file modified during the upload is now reported as a modification of the
+  source instead of a corruption. The command still fails, and `mv` keeps the source.
+- S3-to-S3 with `--enable-additional-checksum` and no `--additional-checksum-algorithm` no longer ends with a warning
+  (exit code 3) when the source object has no comparable checksum.
+- With `--disable-express-one-zone-additional-checksum`, a copy from a directory bucket to a general purpose bucket
+  now gets the default CRC64NVME checksum; add `--disable-default-checksum` to upload without one.
+
+### Underlying libraries
+
+```toml
+s3sync = "=1.66.0"
+s3util-rs = "=1.13.0"
+s3rm-rs = "=1.9.0"
+s3ls-rs = "=1.5.0"
+```
 
 ## [1.11.0] - 2026-12-07
 

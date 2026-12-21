@@ -5,6 +5,7 @@
 //              with the non-exiting `check_state_flag` invoked from
 //              dispatch.rs (a `process::exit(2)` would kill a whole
 //              batch-run instead of failing one line).
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 use anyhow::Result;
 use tracing::info;
 
@@ -27,7 +28,7 @@ pub async fn run_put_bucket_versioning(
         .bucket_name()
         .map_err(|e| anyhow::anyhow!("{}", e.trim_end()))?;
     let status = args.versioning_status();
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
     if args.dry_run {
         info!(bucket = %bucket, status = %status.as_str(), "[dry-run] would put bucket versioning.");
         return Ok(());

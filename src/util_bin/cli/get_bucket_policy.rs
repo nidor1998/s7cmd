@@ -4,6 +4,7 @@
 //              Report println made pipe-safe (ported from s3util-rs 1.9.2).
 //              --policy-only re-indents the stored policy verbatim instead of
 //              normalising it via serde_json::Value (ported from s3util-rs 1.10.7).
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 
 use anyhow::Result;
 
@@ -35,7 +36,7 @@ pub async fn run_get_bucket_policy(
     let bucket = args
         .bucket_name()
         .map_err(|e| anyhow::anyhow!("{}", e.trim_end()))?;
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
     match api::get_bucket_policy(&client, &bucket).await {
         Ok(out) => {
             let pretty = if args.policy_only {
