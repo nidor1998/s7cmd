@@ -614,6 +614,11 @@ mod tests {
             // cp/mv. Off by default, matching the upstream test fixture.
             enable_sync_object_annotations: false,
             disable_check_annotation_etag: false,
+            // Added in s3util-rs 1.13.0: default CRC64NVME checksum state.
+            // Off, matching the upstream test fixture.
+            enable_default_checksum: false,
+            additional_checksum_mode_by_default: false,
+            full_object_checksum_by_default: false,
         }
     }
 

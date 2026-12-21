@@ -2,6 +2,7 @@
 //   src/bin/s3util/cli/presign.rs
 // Adjustments: rewrote crate::cli → super.
 //              Report println made pipe-safe (ported from s3util-rs 1.9.2).
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ pub async fn run_presign(args: PresignArgs, client_config: ClientConfig) -> Resu
         .bucket_key()
         .map_err(|e| anyhow::anyhow!("{}", e.trim_end()))?;
 
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
     let url = api::presign_get_object(
         &client,
         &bucket,

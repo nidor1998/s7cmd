@@ -5,6 +5,7 @@
 //              process creating the bucket (upstream says an existing
 //              bucket's tags are never replaced). The code is unchanged; the
 //              upstream file already targets `super::ExitStatus`.
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 
 use anyhow::Result;
 use tracing::info;
@@ -50,7 +51,7 @@ pub async fn run_create_bucket(
     let bucket_namespace = args.bucket_namespace.as_deref().map(BucketNamespace::from);
     let location_constraint = args.create_bucket_configuration.as_deref();
 
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
 
     // PutBucketTagging replaces the whole tag set, so it must only follow a
     // create that made a new bucket. In us-east-1, CreateBucket answers 200

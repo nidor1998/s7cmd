@@ -1,6 +1,7 @@
 // Vendored from s3util-rs@1.1.0
 //   src/bin/s3util/cli/rm.rs
 // Adjustments: stripped #[cfg(test)] mod tests; rewrote crate::cli → super
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 
 use anyhow::Result;
 use tracing::info;
@@ -18,7 +19,7 @@ pub async fn run_rm(args: RmArgs, client_config: ClientConfig) -> Result<()> {
         .bucket_key()
         .map_err(|e| anyhow::anyhow!("{}", e.trim_end()))?;
 
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
 
     if args.dry_run {
         info!(

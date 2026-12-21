@@ -1,6 +1,7 @@
 // Vendored from s3util-rs@1.6.0
 //   src/bin/s3util/cli/delete_object_annotation.rs
 // Adjustments: none — the upstream file already targets `super::ExitStatus`.
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 
 use anyhow::Result;
 use tracing::info;
@@ -35,7 +36,7 @@ pub async fn run_delete_object_annotation(
     annotation::validate_annotation_name(annotation_name)?;
 
     let request_payer = client_config.request_payer.clone();
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
 
     if args.dry_run {
         info!(

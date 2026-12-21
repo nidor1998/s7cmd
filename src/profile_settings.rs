@@ -1,10 +1,12 @@
-//! Settings of the AWS profile that the pinned libraries do not apply.
+//! Settings of the AWS profile, passed on as command-line options.
 //!
-//! s3sync, s3util-rs, s3rm-rs and s3ls-rs use `--source-profile` /
-//! `--target-profile` only for the credentials and the region, and none of
-//! them reads `s3.addressing_style`. All four fix this after the pinned
-//! versions (unreleased). Until the pins move, s7cmd reads the profile itself
-//! and passes what it finds on as the options the libraries already have:
+//! This was written when s3sync, s3util-rs, s3rm-rs and s3ls-rs used
+//! `--source-profile` / `--target-profile` only for the credentials and the
+//! region and did not read `s3.addressing_style`. The pinned releases
+//! (s3sync 1.66.0, s3util-rs 1.13.0, s3rm-rs 1.9.0, s3ls-rs 1.5.0) apply the
+//! selected profile to the whole SDK config and read `s3.addressing_style`
+//! themselves; s7cmd still reads the profile and passes what it finds on as
+//! the options the libraries have:
 //!
 //! - `endpoint_url` of the selected profile (also in the `[services ...]`
 //!   section the profile refers to) becomes `--source-endpoint-url` /
@@ -14,17 +16,16 @@
 //!   otherwise from the profile the AWS SDK uses (`AWS_PROFILE` or `default`)
 //!   in the SDK's default files: `--aws-config-file` /
 //!   `--aws-shared-credentials-file` apply only with a selected profile.
-//!   It is ignored with `--source-accelerate` / `--target-accelerate` and for
-//!   a bucket given as an ARN, where path-style addressing cannot be used.
+//!   It is ignored with `--source-accelerate` / `--target-accelerate`, for
+//!   a bucket given as an ARN and for an access point alias, where
+//!   path-style addressing cannot be used.
 //!
 //! An option given on the command line (or through its environment variable)
 //! always wins. The other settings of the selected profile (e.g.
-//! `use_fips_endpoint`) have no option to be passed on as, and an
-//! `endpoint_url` of the default profile cannot be taken back when the
-//! selected profile has none; both need the library releases.
+//! `use_fips_endpoint`) are applied by the libraries.
 //!
-//! The options also make the endpoint visible to `mv`'s self-move guard,
-//! which compares the endpoint options of the two sides.
+//! The options make the endpoint visible to `mv`'s self-move guard, which
+//! compares the endpoint options of the two sides.
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -126,9 +127,13 @@ fn profile_options(matches: &clap::ArgMatches, env: &Env) -> Vec<OsString> {
         let settings = load_profile_settings(profile, config_file, credentials_file, env);
 
         // `s3.addressing_style` is a preference shared by every command that
-        // uses the profile, so it is ignored where the AWS SDK rejects
-        // path-style addressing: with Transfer Acceleration and with a bucket
-        // given as an ARN (as s3sync does, and the other libraries with it).
+        // uses the profile, so it is ignored where path-style addressing
+        // cannot be used: with Transfer Acceleration and with a bucket given
+        // as an ARN, which the AWS SDK rejects (as s3sync does, and the other
+        // libraries with it), and with an access point alias, as access
+        // points support only virtual-hosted-style addressing (as s3util-rs
+        // does). The option would be explicit, so the library could not
+        // ignore it there itself.
         let is_flag_set = |long: &str| {
             id_of(long)
                 .is_some_and(|id| matches!(sub_matches.try_get_one::<bool>(id), Ok(Some(true))))
@@ -141,6 +146,7 @@ fn profile_options(matches: &clap::ArgMatches, env: &Env) -> Vec<OsString> {
             && !is_path_style_forced
             && !is_flag_set(&format!("{side}-accelerate"))
             && !is_arn_bucket(bucket)
+            && !is_access_point_alias(bucket)
         {
             options.push(format!("--{force_path_style}").into());
         }
@@ -160,6 +166,16 @@ fn profile_options(matches: &clap::ArgMatches, env: &Env) -> Vec<OsString> {
 /// Point. `bucket` is the path without `s3://`.
 fn is_arn_bucket(bucket: &str) -> bool {
     bucket.starts_with("arn:")
+}
+
+/// Returns true if the bucket is an access point alias: S3 reserves the
+/// `-s3alias` suffix for the aliases of access points and `--ol-s3` for
+/// those of Object Lambda Access Points (the same check as s3util-rs).
+/// `bucket` is the path without `s3://`, so only the part before the first
+/// `/` is the bucket name.
+fn is_access_point_alias(bucket: &str) -> bool {
+    let bucket = bucket.split('/').next().unwrap_or_default();
+    bucket.ends_with("-s3alias") || bucket.ends_with("--ol-s3")
 }
 
 /// `argv` with `options` right after the subcommand name, where they are
@@ -879,6 +895,53 @@ endpoint_url = not-a-url
                 "{bucket}"
             );
         }
+    }
+
+    /// Access points support only virtual-hosted-style addressing, so the
+    /// profile setting is ignored for an access point alias, as s3util-rs
+    /// does; the endpoint still applies. Only the bucket name counts: a key
+    /// that ends like an alias does not.
+    #[test]
+    fn path_style_of_the_profile_is_ignored_with_an_access_point_alias() {
+        let files = files();
+        for bucket in [
+            "my-ap-abcdefghijklmnopqrstuvwxyz0123-s3alias",
+            "my-olap-abcdefghijklmnopqrstuvwxyz0123--ol-s3",
+        ] {
+            assert_eq!(
+                options(
+                    &files,
+                    &[
+                        "cp",
+                        "--target-profile",
+                        "minio",
+                        "/local/file",
+                        &format!("s3://{bucket}/dir/key")
+                    ],
+                    &no_env()
+                ),
+                ["--target-endpoint-url=http://127.0.0.1:9000"],
+                "{bucket}"
+            );
+        }
+
+        assert_eq!(
+            options(
+                &files,
+                &[
+                    "cp",
+                    "--target-profile",
+                    "minio",
+                    "/local/file",
+                    "s3://bucket/dir-s3alias"
+                ],
+                &no_env()
+            ),
+            [
+                "--target-force-path-style",
+                "--target-endpoint-url=http://127.0.0.1:9000"
+            ]
+        );
     }
 
     /// The explicit option is not overridden.

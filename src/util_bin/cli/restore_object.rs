@@ -1,6 +1,7 @@
 // Vendored from s3util-rs@1.3.0
 //   src/bin/s3util/cli/restore_object.rs
 // Adjustments: no tests stripped; rewrote crate::cli → super
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 use anyhow::Result;
 use aws_sdk_s3::types::{GlacierJobParameters, RestoreRequest};
 use tracing::info;
@@ -39,7 +40,7 @@ pub async fn run_restore_object(
     }
     let restore_request = req.build();
 
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
     if args.dry_run {
         info!(
             bucket = %bucket,

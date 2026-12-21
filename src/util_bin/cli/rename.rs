@@ -1,4 +1,5 @@
 // Vendored from s3util-rs@1.5.2 src/bin/s3util/cli/rename.rs
+// Adjustments: Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 use anyhow::Result;
 use tracing::info;
 
@@ -16,7 +17,7 @@ pub async fn run_rename(args: RenameArgs, client_config: ClientConfig) -> Result
         .target_bucket_key()
         .map_err(|e| anyhow::anyhow!("{}", e.trim_end()))?;
 
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&src_bucket).await;
 
     if args.dry_run {
         info!(

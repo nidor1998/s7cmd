@@ -6,6 +6,7 @@
 // `get-bucket-lifecycle-configuration` — fails the parse; the runner maps that
 // error to a hint pointing at `--transition-default-minimum-object-size`,
 // which sends the value as the request parameter S3 actually accepts.
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 use anyhow::{Context, Result};
 use tracing::info;
 
@@ -48,7 +49,7 @@ pub async fn run_put_bucket_lifecycle_configuration(
         .with_context(|| format!("parsing JSON from {config_arg}"))?;
     let cfg = parsed.into_sdk()?;
 
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
     if args.dry_run {
         info!(bucket = %bucket, "[dry-run] would put bucket lifecycle configuration.");
         return Ok(());

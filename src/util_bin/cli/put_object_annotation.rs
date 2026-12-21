@@ -3,6 +3,7 @@
 // Adjustments: none beyond the note below — the upstream file already
 //              targets `super::ExitStatus`.
 //              Report println made pipe-safe (ported from s3util-rs 1.9.2).
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 
 use anyhow::{Context, Result};
 use aws_sdk_s3::primitives::ByteStream;
@@ -68,7 +69,7 @@ pub async fn run_put_object_annotation(
     let crc64 = annotation::crc64nvme_base64(&payload);
     let request_payer = client_config.request_payer.clone();
 
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
 
     if args.dry_run {
         info!(

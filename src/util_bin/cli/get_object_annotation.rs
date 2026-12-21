@@ -12,6 +12,7 @@
 //              ported from s3util-rs PR #51, storage/local/fs_util.rs. Replace
 //              them with s3util_rs::storage::local::fs_util::persist_temp_file
 //              once a release that has it is pinned.
+//              Per-bucket S3 client (create_client_for_bucket) ported from s3util-rs 1.13.0.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -425,7 +426,7 @@ pub async fn run_get_object_annotation(
         .ok_or_else(|| anyhow::anyhow!("outfile is required"))?;
 
     let request_payer = client_config.request_payer.clone();
-    let client = client_config.create_client().await;
+    let client = client_config.create_client_for_bucket(&bucket).await;
 
     let params = GetObjectAnnotationParams {
         bucket: &bucket,
