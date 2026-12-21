@@ -12,6 +12,8 @@
 //! - `s3.addressing_style = path` becomes `--source-force-path-style` /
 //!   `--target-force-path-style`. This one is read from the selected profile,
 //!   otherwise from the profile the AWS SDK uses (`AWS_PROFILE` or `default`).
+//!   It is ignored with `--source-accelerate` / `--target-accelerate` and for
+//!   a bucket given as an ARN, where path-style addressing cannot be used.
 //!
 //! An option given on the command line (or through its environment variable)
 //! always wins. The other settings of the selected profile (e.g.
@@ -101,21 +103,35 @@ fn profile_options(matches: &clap::ArgMatches, env: &Env) -> Vec<OsString> {
         let Some(force_path_style_id) = id_of(&force_path_style) else {
             continue;
         };
-        if !value_of(side)
-            .and_then(OsStr::to_str)
-            .is_some_and(|path| path.starts_with("s3://"))
-        {
-            continue;
-        }
+        let path = value_of(side).and_then(OsStr::to_str).unwrap_or_default();
+        // `ls` without a path lists the buckets, which is an S3 request too.
+        let is_bucket_listing = name == "ls" && path.is_empty();
+        let bucket = match path.strip_prefix("s3://") {
+            Some(bucket_and_key) => bucket_and_key,
+            None if is_bucket_listing => "",
+            None => continue,
+        };
 
         let profile = option_value(&format!("{side}-profile")).and_then(OsStr::to_str);
         let settings = load_profile_settings(profile, config_file, credentials_file, env);
 
+        // `s3.addressing_style` is a preference shared by every command that
+        // uses the profile, so it is ignored where the AWS SDK rejects
+        // path-style addressing: with Transfer Acceleration and with a bucket
+        // given as an ARN (as s3sync does, and the other libraries with it).
+        let is_flag_set = |long: &str| {
+            id_of(long)
+                .is_some_and(|id| matches!(sub_matches.try_get_one::<bool>(id), Ok(Some(true))))
+        };
         let is_path_style_forced = !matches!(
             sub_matches.try_get_one::<bool>(force_path_style_id),
             Ok(Some(false))
         );
-        if settings.path_style && !is_path_style_forced {
+        if settings.path_style
+            && !is_path_style_forced
+            && !is_flag_set(&format!("{side}-accelerate"))
+            && !is_arn_bucket(bucket)
+        {
             options.push(format!("--{force_path_style}").into());
         }
 
@@ -128,6 +144,12 @@ fn profile_options(matches: &clap::ArgMatches, env: &Env) -> Vec<OsString> {
         }
     }
     options
+}
+
+/// Returns true if the bucket is given as an ARN, e.g. a Multi-Region Access
+/// Point. `bucket` is the path without `s3://`.
+fn is_arn_bucket(bucket: &str) -> bool {
+    bucket.starts_with("arn:")
 }
 
 /// `argv` with `options` right after the subcommand name, where they are
@@ -750,6 +772,103 @@ endpoint_url = not-a-url
                 &env
             ),
             ["--target-force-path-style"]
+        );
+    }
+
+    /// The AWS SDK rejects path-style addressing with Transfer Acceleration,
+    /// so the profile setting is ignored; the endpoint still applies.
+    #[test]
+    fn path_style_of_the_profile_is_ignored_with_accelerate() {
+        let files = files();
+        assert_eq!(
+            options(
+                &files,
+                &[
+                    "sync",
+                    "--source-profile",
+                    "with_path_style",
+                    "--target-profile",
+                    "minio",
+                    "--target-accelerate",
+                    "s3://source/",
+                    "s3://target/"
+                ],
+                &no_env()
+            ),
+            [
+                "--source-force-path-style",
+                "--target-endpoint-url=http://127.0.0.1:9000"
+            ]
+        );
+    }
+
+    /// The AWS SDK rejects path-style addressing with a bucket given as an
+    /// ARN, so the profile setting is ignored; the endpoint still applies.
+    #[test]
+    fn path_style_of_the_profile_is_ignored_with_an_arn_bucket() {
+        let files = files();
+        for bucket in [
+            "arn:aws:s3:us-east-1:111111111111:accesspoint/my-ap",
+            "arn:aws:s3::111111111111:accesspoint/xxxx.mrap",
+        ] {
+            assert_eq!(
+                options(
+                    &files,
+                    &[
+                        "cp",
+                        "--target-profile",
+                        "minio",
+                        "/local/file",
+                        &format!("s3://{bucket}/key")
+                    ],
+                    &no_env()
+                ),
+                ["--target-endpoint-url=http://127.0.0.1:9000"],
+                "{bucket}"
+            );
+        }
+    }
+
+    /// The explicit option is not overridden.
+    #[test]
+    fn force_path_style_option_is_kept_with_accelerate_and_an_arn_bucket() {
+        let files = files();
+        let argv = argv(
+            &files,
+            &[
+                "cp",
+                "--target-profile",
+                "with_path_style",
+                "--target-force-path-style",
+                "--target-accelerate",
+                "/local/file",
+                "s3://arn:aws:s3::111111111111:accesspoint/xxxx.mrap/key",
+            ],
+        );
+        let matches = try_get_matches_with_env(&argv, &no_env()).unwrap();
+        assert_eq!(
+            raw_value(&matches, "target_force_path_style").as_deref(),
+            Some("true")
+        );
+    }
+
+    /// `ls` without a path lists the buckets of the profile's endpoint.
+    #[test]
+    fn profile_settings_apply_to_a_bucket_listing() {
+        let files = files();
+        let args = ["ls", "--target-profile", "minio"];
+        assert_eq!(
+            options(&files, &args, &no_env()),
+            [
+                "--target-force-path-style",
+                "--target-endpoint-url=http://127.0.0.1:9000"
+            ]
+        );
+
+        let matches = try_get_matches_with_env(&argv(&files, &args), &no_env()).unwrap();
+        assert_eq!(
+            raw_value(&matches, "target_endpoint_url").as_deref(),
+            Some("http://127.0.0.1:9000")
         );
     }
 
