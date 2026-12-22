@@ -813,162 +813,123 @@ The codebase is built through spec-driven development with human review at every
 
 > Assessment date: 2026-12-22.
 >
-> Assessed revision: commit `9b47985` on branch `docs/quality-verification-v1.12.0`, Cargo version 1.12.0. This is tag `v1.12.0` plus two commits that change only `README.md`.
+> Assessed revision: commit `dce2f33`, Cargo version 1.12.0. Compared with tag `v1.12.0`, only `README.md` differs.
 >
-> Assessor: Claude Fable 5.2 (model ID `claude-fable-5-2`), an AI model made by Anthropic, working as a coding agent with read access to the repository and a local shell.
+> Assessor: Claude Opus 5.6 (model ID `claude-opus-5-6`), an AI model made by Anthropic, working as a coding agent with a local shell. s7cmd's code was generated with Claude Code, a product of the same company, so this is not an assessment by an unrelated party.
 >
-> This section was written from scratch for this revision. It states what was read, what was run, and what was observed. It is not a certification, and it does not replace your own testing against your own data.
+> This section was written from scratch for this revision. It states what was read, what was run and what was observed. It is not a certification.
 
-#### Scope and method
+#### What was examined
 
-- **Source code.** All 86 Rust files under `src/` (22,502 lines) were read in full by the assessor, including the test modules inside them.
-- **Test code.** All 98 test files under `tests/`, `tests/common/mod.rs` and `tests/README.md` (29,291 lines of Rust) were read in full by three sub-agents of the same model, which reported with file and line references. The assessor spot-checked those references against the files. Statements below about test files rest on those reports.
-- **Build and release files.** `Cargo.toml`, `build.rs`, `deny.toml`, `.cargo/` settings, the five GitHub Actions workflows, `Dockerfile` and `SECURITY.md` were read.
-- **Checks.** The static checks and the offline test suite were re-run locally (macOS, arm64). Results are in the next subsection.
-- **Coverage.** The supplied `lcov.info` was analyzed with a script written for this assessment. The file was not regenerated.
-- **Experiments.** The debug binary built from this revision was run against a mock S3 server written for this assessment, listening only on `127.0.0.1`, with made-up credentials and with the AWS configuration files pointed at paths that do not exist. The mock recorded every request it received.
-- **Not done.** The live-AWS end-to-end suite was not run, and no request was sent to AWS. The four libraries that perform the actual transfers, listings and deletions (`s3sync`, `s3util-rs`, `s3rm-rs`, `s3ls-rs`) and the other 388 packages in `Cargo.lock` were not reviewed. Only macOS was used; Linux and Windows behavior was not observed.
+- **Source code.** All 86 Rust files under `src/` (22,502 lines, of which 11,694 are test code) were read in full.
+- **Test code.** All 98 test files under `tests/` and their shared helper file were read in full by three sub-agents working for the assessor. The assessor scanned all of them by script and checked a sample of the sub-agents' statements against the files. Statements about test files below rest on that.
+- **Build and release files.** `Cargo.toml`, `deny.toml`, `Dockerfile` and the GitHub Actions workflows.
+- **Coverage.** The supplied `lcov.info` (unit, offline and live-AWS tests combined) was analyzed. It was not regenerated.
+- **Experiments.** The debug binary was run on macOS (arm64) against small S3-like servers written for this assessment, on the local machine only, with made-up credentials. Some of these servers returned damaged data, refused requests or stopped answering on purpose.
+- **Not examined.** The live-AWS tests were not run, and nothing was sent to AWS. The four libraries that perform most of the work (`s3sync`, `s3util-rs`, `s3rm-rs`, `s3ls-rs`; about 194,000 lines under `src/`, including their tests) were read only in part: mainly downloading, verification, delete confirmation and the hiding of secrets in logs. The other 388 packages in `Cargo.lock` were not read. Linux and Windows were not used.
 
-#### Checks re-run
-
-Tool versions: rustc 1.100.1, cargo-deny 0.20.2.
+#### Checks run
 
 | Check | Result |
 |---|---|
-| `cargo fmt --all -- --check` | Exit 0, no differences |
-| `cargo clippy --all-features --all-targets -- -D warnings` | Exit 0, no warnings |
-| The same clippy command with `--cfg e2e_test` (compiles and lints the e2e tests without running them) | Exit 0, no warnings |
-| `cargo deny check` | `advisories ok, bans ok, licenses ok, sources ok` |
-| `cargo doc --no-deps` | Exit 0 |
-| `cargo test --all-features --locked`, AWS credentials hidden, `RUST_MIN_STACK=16777216` as in CI | 1,462 passed, 0 failed, 0 ignored |
-| The same test command without `RUST_MIN_STACK` | Aborted: one unit test overflowed its stack (finding 9) |
-
-The 1,462 tests are 633 unit tests and 829 tests in 69 offline integration-test files. The other 29 test files are the live-AWS suite and compile to nothing without `--cfg e2e_test`.
+| `cargo fmt --all --check` | No differences |
+| `cargo clippy --all-features --all-targets -- -D warnings` | No warnings |
+| The same with `--cfg e2e_test` (compiles the live-AWS tests without running them) | No warnings |
+| `cargo deny check` (known vulnerabilities, licenses, sources) | advisories, bans, licenses and sources ok |
+| `cargo test --all-features`, AWS credentials hidden | 1,462 passed, 0 failed, 0 ignored |
 
 #### Tests and coverage
 
-Test functions counted in the source:
-
-| Kind | Files | Test functions |
-|---|---|---|
-| Unit tests in `src/` | 41 test modules | 634 (one is Linux-only) |
-| Offline process-level tests (`tests/cli_*.rs`, `tests/batch_run.rs`) | 69 | 806 |
-| Live-AWS tests (`tests/e2e_*.rs`) | 29 | 264 |
-
-Figures from the supplied `lcov.info`, which covers the 84 files under `src/` that contain executable code:
-
-| Measure | Total | Not executed | Covered |
+| Measure (from `lcov.info`) | Covered | Total | Rate |
 |---|---|---|---|
-| Lines, from the file's summary records (`LF`/`LH`) | 13,629 | 240 | 98.24% |
-| Lines, from the file's per-line records (`DA`) | 12,872 | 157 | 98.78% |
-| Functions (`FNF`/`FNH`) | 1,520 | 33 | 97.83% |
-| Lines outside test modules, from the per-line records | 4,997 | 125 | 97.50% |
+| Lines | 13,389 | 13,629 | 98.24% |
+| Functions | 1,487 | 1,520 | 97.83% |
+| Lines of program code only, test code excluded (calculated from the per-line records) | 4,880 | 5,005 | 97.50% |
 
-- The two line totals come from the same file and differ; both are shown as found. The file has no branch or region records.
-- 61% of the measured lines are test code inside `src/`. The last row excludes it.
-- The 125 unexecuted program lines are mostly error branches. Examples: the "Deletion cancelled." answer to the `clean` confirmation prompt (`src/clean_bin/mod.rs:76-78`), the `clean` failure and abnormal-termination returns (`:100-137`), the `cp` return for exit code 3 (`src/util_bin/cli/cp.rs:43`), the `mv` refusal when the source cannot be inspected (`src/util_bin/cli/mv.rs:246-251`), and the fallback when a file mode cannot be set (`src/util_bin/cli/get_object_annotation.rs:270-275`).
-- Coverage measures only s7cmd's own `src/`. It says nothing about the four libraries.
+- The source contains 634 unit tests, 806 offline tests that start the real program, and 264 live-AWS tests.
+- The 125 program lines that no test executed are mostly error handling. They include declining the `clean` confirmation, several `clean` failure paths, the recording of a crashed `batch-run` task, and the refusal of `mv` when the source cannot be inspected.
+- Coverage shows that a line was executed, not that its result was checked. It covers s7cmd's own code, not the four libraries.
 
-What the tests do and do not check, from the reading of the test files:
+What the tests leave open:
 
-- 51 of the 77 tests in `tests/cli_help.rs` assert only that `--help` exits 0.
-- No offline `--dry-run` test counts requests. The 45 dry-run tests in `tests/cli_dry_run.rs` run without any server and assert the exit code and log text. The live-AWS dry-run tests (34) check that AWS state is unchanged afterwards.
-- Offline tests that do inspect requests exist for `sync` (20 tests against a recording server), for the `mv` self-move guard, for profile settings and for Ctrl-C handling.
-- In the live-AWS suite, 30 tests check a state-changing command by exit code only, with no read-back. No live test covers `sync --delete`, `clean --dry-run`, object encryption options (SSE-KMS, SSE-C), additional-checksum options, a completed multipart S3-to-S3 copy, or the default CRC64NVME verification added in 1.12.0. The largest object transferred and compared byte for byte is 16 MiB; the largest listing is 300 objects.
-- Live-AWS tests clean up with explicit calls at the end of each test. A test that fails before that point leaves its bucket behind. All bucket names are generated per test, and no test deletes a resource it did not create.
-
-#### Architecture
-
-- s7cmd is one binary with 56 subcommands. `sync` is provided by `s3sync` 1.66.0, `clean` by `s3rm-rs` 1.9.0, `ls` by `s3ls-rs` 1.5.0 and 52 subcommands by `s3util-rs` 1.13.0. All four are pinned to exact versions. `batch-run` is s7cmd's own.
-- s7cmd's own code is the command-line definition (`src/cli.rs`), dispatch and exit codes (`src/dispatch.rs`), AWS profile settings (`src/profile_settings.rs`), `batch-run` (`src/batch_run/`) and copies of the four libraries' command-line front ends (`src/*_bin/`).
-- The copied front ends were compared with the pinned libraries' own front-end sources, ignoring comments, blank lines and test modules: 37 of 71 files have identical program text and 34 differ. The differences were read on the s7cmd side but were not traced line by line against upstream.
-- `unsafe` appears 12 times in `src/`, all in test modules, all to set or remove an environment variable.
-- Outside test modules, the process is ended directly in two places: clap's exit on a command-line error in `src/main.rs`, and exit code 130 on a second Ctrl-C in `batch-run` (`src/batch_run/mod.rs:371`).
-- Each `batch-run` line runs under `catch_unwind`; a panic in one line is reported as exit code 101 for that line.
-- Exit codes: 0 success, 1 error, 2 invalid arguments or configuration, 3 warning, 4 not found, 101 panic, 130 interrupted.
-- Release workflow: builds use `--locked`, publish a SHA-256 file and a build-provenance attestation per archive. `deny.toml` allows only crates.io as a source, bans `openssl-sys` and has an empty advisory ignore list. New dependency versions must be at least 3 days old.
+- No live-AWS test uses `sync --delete`, `clean --delete-all-versions`, `--max-delete`, SSE-KMS or SSE-C objects, or the additional-checksum options, and none checks the default CRC64NVME verification of `cp`, `mv` and `sync`.
+- There is no live-AWS test of a successful `restore` or `put-bucket-replication`. The largest object transferred and then compared byte for byte is 16 MiB.
+- No offline test runs `cp`, `mv` or `sync` with damaged data. For this assessment that was done by experiment (next subsection).
+- Many tests of bucket-configuration commands check only the exit code. For most of these commands no offline test shows a request being accepted by a server.
+- Two live-AWS tests are skipped, and still count as passed, when their environment variable is not set.
 
 #### Behavior observed in experiments
 
-All rows were observed on the mock server, which recorded the requests.
-
-| Scenario | Observed |
+| Situation | Observed result |
 |---|---|
-| `--dry-run` on `rm`, `cp` (upload and download), `mv`, `create-bucket` (with and without `--tagging`), `delete-bucket`, `put-bucket-versioning`, `put-bucket-policy`, `delete-bucket-policy`, `put-object-tagging`, `restore` | Exit 0, 0 requests |
-| `clean --dry-run`, `sync --dry-run`, `sync --dry-run --delete` | Exit 0, 1 listing request, no write or delete request |
-| `clean` without `--force`, no terminal | Exit 2, 0 requests |
-| `clean --dry-run --force` | Rejected, exit 2 |
-| `mv` S3 to S3 | Requests in order: HEAD, GET tagging, GET, PUT, then DELETE of the source |
-| `mv` of an object onto itself | Exit 1, 0 requests |
-| The same with the two sides spelled `127.0.0.1` and `localhost` | Exit 1 after 2 HEAD requests, nothing copied or deleted |
-| Upload where the server returns a wrong ETag: `cp` | Exit 1. The object stays in the bucket |
-| The same with `mv` | Exit 1, local source kept, also with `--no-fail-on-verify-error` |
-| The same with `mv --disable-etag-verify` | Exit 0, local source deleted |
-| The same with `sync` | Exit 3 |
-| Download where the server returns altered bytes: `cp` | Exit 3 with a warning. The altered file stays at the target path (finding 4) |
-| The same with `mv` | Exit 1, source object not deleted, altered file stays |
-| The same with `sync` | Exit 3, altered files stay |
-| Missing bucket | Exit 4 for `head-bucket`, `get-bucket-policy`; exit 1 for `rm`, `cp`, `ls`, `clean`, `delete-bucket-policy` |
-| Upload to the mock (a custom endpoint) | No `x-amz-checksum-*` header was sent, consistent with the documented rule that a custom endpoint turns the default CRC64NVME checksum off. The default-on behavior against AWS was not observed |
-| `-vvv`, with and without `--aws-sdk-tracing`, on `ls`, `sync`, `clean`, `cp` with an SSE-C key | The secret access key and the SSE-C key did not appear in the output |
-| `batch-run`, one line exits 4 | Batch stops, exit 4; with `--continue-on-warning` the next line runs |
-| `batch-run --continue-on-error`, lines exiting 1, 4, 2, 0 | All lines run, exit 1 |
-| `batch-run`, invalid third line | Without `--streaming` the invalid line is found when the script is read, yet line 1 still ran first (1 request); exit 1 |
-| `batch-run --check-format` | Exit 1 on the invalid script, 0 requests |
-| `batch-run` with 2,000 and 20,000 dry-run lines (release build of the same source) | Peak memory 76 MB and 130 MB; 30 MB with `--streaming` |
+| Upload and download of an empty, a 1,000-byte and a 20 MB file; `sync` in both directions | Data identical, exit 0 |
+| `--dry-run` on 33 state-changing commands (all except `rename`) | Exit 0; no write or delete request was sent |
+| `clean` without `--force` and without a terminal | Refused, exit 2, nothing deleted |
+| `clean` confirmation prompt | Only the exact word `yes` deleted anything |
+| `sync --delete` when listing the source fails, at the start or on the second page | Exit 1, no local file deleted |
+| `sync --delete --max-delete 1` | One deletion |
+| Damaged download, object has a full-object checksum, checking on | `cp` and `sync`: exit 1, the old local file is kept |
+| Damaged download, only the ETag can be checked | `cp` and `sync`: exit 3 with a warning; `mv`: exit 1, source kept. In all three the damaged file replaces the local file (finding 3) |
+| Damaged download, nothing can be checked | Exit 0 (finding 4) |
+| Upload stored wrongly, or refused, by the server | Exit 1; `mv` keeps the local source |
+| Connection cut during a download | Exit 1, old file kept, no temporary file left |
+| `mv` of an object onto itself through two spellings of the same address | Refused, exit 1, object kept |
+| Object key containing `../` that points outside the target directory | `sync` refused it, exit 3; `cp` wrote only the last part of the name, inside the target directory |
+| Unknown field in a bucket-configuration JSON file (8 commands) | Exit 1, nothing sent |
+| Detailed logs (`-vvv`, with and without `--aws-sdk-tracing`) of `cp`, `mv`, `sync`, `ls`, `clean`, `head-object` | Secret key and session token not printed; the access key ID, which is not a secret, appears in some of them |
+| `batch-run` with a failing line | Stops at the first failure by default. An invalid line does not prevent the lines before it from running, as documented |
 
-#### Findings, ordered by impact
+In these experiments no command sent a write or delete request for anything outside the key or prefix it was given.
 
-1. **No default timeout, and `cp`/`mv` do not stop on Ctrl-C when the server stops answering.** Against a server that accepts a request and never replies, `head-object` was still waiting after 90 seconds. With `--operation-timeout-milliseconds 3000` it exited 1 after 3.1 seconds. In the same situation `cp` (upload and download) and `mv` were still running 25 seconds after Ctrl-C, also after a second Ctrl-C. `ls`, `sync` and `clean` exited 130 within about 3 seconds. `rm` and `head-object` were ended by the signal itself. A `batch-run` whose current line was stalled kept running after the first Ctrl-C and exited 130 after the second.
-2. **Seven offline tests can send signed, state-changing requests to AWS.** `tests/cli_put_bucket_versioning.rs:74` and `:89`, `tests/cli_put_bucket_accelerate_configuration.rs:79` and `:93`, `tests/cli_put_bucket_request_payment.rs:75` and `:86`, and `tests/cli_restore_object.rs:88` run a real command against a bucket named `example` with no endpoint override, no `--dry-run` and the inherited environment. They assert only that the exit code is not 2. On a machine with AWS credentials a plain `cargo test` sends these requests. `tests/README.md:13` states that the offline tests talk only to a loopback mock.
-3. **Secret redaction in `batch-run` logs depends on the option being spelled correctly.** Values after `--target-secret-access-key` (space and `=` forms), `--target-session-token`, `--source-sse-c-key` and `--target-access-key` were masked. A value was printed in the log when the option was misspelled (`--target-secret-acces-key`), did not exist (`--target-secret-key`), was upper-case, or was written as `--target-secret-access-key= VALUE`.
-4. **A download that fails verification is kept, and `cp` reports it with exit code 3.** See the table. A script that treats only exit code 1 as failure will use the altered file.
-5. **Many options are also read from environment variables with unprefixed names.** With `STORAGE_CLASS=GLACIER` in the environment, `cp` sent `x-amz-storage-class: GLACIER`. With `FILTER_EXCLUDE_REGEX='.*'`, `sync` uploaded nothing and exited 0. 27 generic names such as `DRY_RUN`, `FORCE` and `DELETE` are excluded from this (`src/cli.rs`), and `DRY_RUN=true` was confirmed to be ignored.
-6. **A stray extra argument is accepted.** `rm s3://bk/new bash` deleted the object and exited 0. The per-subcommand shell-completion option is kept as a hidden positional argument (`src/cli.rs`).
-7. **The exit code for a missing bucket differs by subcommand** (4 or 1; see the table).
-8. **Log lines of the `s3util-rs`-derived subcommands contain ANSI color codes when stderr is a file.** Observed for `rm`, `cp`, `head-bucket`; `NO_COLOR=1` did not change it; `--disable-color-tracing` removes them. `ls`, `clean` and `sync` did not emit them.
-9. **One unit test overflows the default test-thread stack.** With the AWS config file missing, `dispatch::tests::dispatch_create_bucket_dry_run_succeeds` aborted the debug test binary in 3 of 3 runs. It passes with `RUST_MIN_STACK=16777216`, which CI sets. The same command ran without error in the debug and release binaries.
-10. **`batch-run` checks a local `sync` source when the script is read.** A `sync` line whose source directory does not exist yet is rejected with exit 2 before any line runs, so a script cannot create that directory in an earlier line.
-11. **CI gaps.** The CI clippy job runs without `--all-targets` and without the e2e configuration, so test code is not linted there. The live-AWS suite does not run in CI. CI test jobs do not use `--locked`. Workflow actions are referenced by tag except one. The `Dockerfile` uses unpinned base-image tags and builds without `--locked`.
-12. **Stale comments.** Comments in `src/cli.rs` describe behavior as "unreleased after" library versions older than the pinned ones. `tests/e2e_exit_codes.rs:282` refers to a test file that does not exist.
+#### Findings
 
-No case was found in the source reading or the experiments where a command deleted or overwrote data it was not asked to, where `--dry-run` sent a write or delete request, or where `mv` deleted its source after a failed or unverified copy (other than with verification switched off by the user).
+The numbers are labels, not a ranking.
 
-#### What this assessment does not establish
-
-- That the four libraries are correct. They do the transfers, checksums, listings and deletions, and they were not reviewed.
-- That the live-AWS tests pass at this revision. They were not run for this assessment.
-- Behavior against AWS itself, against other S3-compatible services, on Linux or Windows, with large objects, with large listings, or under network faults other than the ones in the table.
-- That `lcov.info` corresponds to this revision. It was taken as supplied.
-- The absence of defects. Reading and testing can show defects; they cannot show there are none.
+1. **`cp` and `mv` can wait forever, and Ctrl-C does not stop them while the server is silent.** There is no default limit on how long an operation may take. Against a server that accepted the connection and never answered, `cp` and `mv` were still running 24 seconds after the first Ctrl-C and 12 seconds after the second, and had to be killed. `ls`, `sync` (waiting for its first listing), `clean`, `rm` and `head-object` stopped within about 3 seconds. `batch-run` stopped at the second Ctrl-C. With `--operation-timeout-milliseconds 3000`, `cp` ended by itself with exit 1. In a slow download that did finish, an interrupted `cp` ended only when the server had finished sending, about 19 seconds later. A 400 KB file had then been replaced by the complete new version although the exit code was 130 (interrupted).
+2. **Seven offline tests can send real change requests to AWS.** They are in `tests/cli_put_bucket_versioning.rs`, `tests/cli_put_bucket_accelerate_configuration.rs`, `tests/cli_put_bucket_request_payment.rs` (two each) and `tests/cli_restore_object.rs` (one). They use a bucket named `example` and whatever credentials the machine has. Redirecting the default address to a local server caught exactly seven requests. This affects developers who run `cargo test`, not users of the program. `tests/README.md` says that the offline tests contact only a local server.
+3. **A download that fails the ETag check still replaces the existing local file.** `cp` and `sync` report it with exit code 3 (warning). A script that treats only exit code 1 as failure would go on with the damaged file. The README documents the warning, but not that the old file is gone. An ETag difference does not always mean damage, which is the README's stated reason for a warning. When a full-object checksum such as CRC64NVME was compared, the old file was kept.
+4. **`mv` can delete a source that was not verified, or that changed after it was copied.**
+   - If the object has neither a usable ETag (for example with SSE-KMS) nor a stored checksum, there is nothing to compare. `mv` then deletes the source and exits 0 without a warning, even if the data was damaged on the way. Only the `-v` log shows it (`etag_verified=0 checksum_verified=0`).
+   - In a bucket without versioning, if someone else overwrites the source after `mv` has read it, `mv` deletes the newer data. In a versioned bucket the code deletes only the version that was copied.
+5. **At the `clean` confirmation inside `batch-run`, the first Ctrl-C has no effect.** The prompt keeps waiting, and typing `yes` afterwards still deletes the objects. A second Ctrl-C ends the program. Outside `batch-run`, the first Ctrl-C ends it. In both cases a declined confirmation gives exit code 0, so a script cannot tell it from a completed deletion by the exit code.
+6. **Environment variables with common names can change what a command does.** With `STORAGE_CLASS=GLACIER` set, `cp` uploaded into that storage class. With `FILTER_EXCLUDE_REGEX='.*'` set, `sync` copied nothing and exited 0. The most dangerous names, such as `DELETE`, `FORCE` and `DRY_RUN`, are ignored on purpose.
+7. **`batch-run` prints a secret if its option name is misspelled.** Correctly written credential options are masked in the log. The secret was printed for `--target-secret-acces-key`, `--target-secret-key`, the option in capital letters, and a space after `=`.
+8. **`clean` works on prefixes, not folders.** `clean s3://bucket/foo` also deletes `foobar/1` and `foo.txt`. A trailing slash (`foo/`) limits it to that "folder".
+9. **The final exit code of `batch-run` can hide a crash or an interruption.** Codes 101 (crash) and 130 (interrupted) rank below 3 (warning) and 4 (not found). In one run a "not found" line followed by an interrupted line gave exit 4. The order is documented for 130; the summary line still shows the skipped line.
+10. **Smaller points.** `rm s3://bucket/key bash` is accepted and deletes the object, because the last word is read as a hidden shell-completion option. `cp`, `rm` and `put-bucket-tagging` write color codes into redirected log output, also with `NO_COLOR=1`; `--disable-color-tracing` is the option for turning them off.
+11. **Automated checks on GitHub are narrower than the local ones.** They build and test on Linux, Windows and macOS, but do not run the live-AWS tests, do not lint the test code, and do not use `--locked` for tests. Release builds do use `--locked` and publish a SHA-256 file and a build-provenance attestation. The `Dockerfile` does not use `--locked` and does not pin its base images.
 
 #### Conclusion: can s7cmd be relied on?
 
-- **For non-engineers.** In everything that was read and run here, s7cmd did what its commands say, refused the dangerous cases it claims to refuse, and reported failures with a non-zero exit code. Its previews (`--dry-run`) changed nothing. No behavior was found that destroys data by itself. The assessment covered s7cmd's own code completely, but not the four libraries underneath it that move and delete the data, and not real AWS.
-- **What "reliable" depends on.** The observed weaknesses concern how the tool behaves when something else goes wrong or when it is used in scripts:
-  - A stalled server can make a command wait indefinitely, and `cp`/`mv` may then need to be killed (finding 1).
-  - Exit code 3 means "finished with a warning", and one such warning is a downloaded file that failed verification (finding 4).
-  - Environment variables with common names can change what a command does (finding 5).
-  - A secret typed into a batch script with a misspelled option name is written to the log (finding 3).
-  - Running the test suite on a machine with AWS credentials contacts AWS (finding 2).
-- **Practical use.** Preview destructive work with `--dry-run`, set a timeout for unattended runs, treat every non-zero exit code including 3 as needing attention, run scripts with a clean environment, and try the tool on non-critical data first.
+**In plain words.** For everyday copying, synchronizing, listing and deleting on Amazon S3, this assessment found no reason to regard s7cmd as unreliable. In the tests and experiments it copied data correctly, previews changed nothing, bulk deletion asked first or refused, and it kept the original when a move visibly failed. Most problems were reported by a message and a non-zero exit code.
 
-#### Final summary and rating
+It is not free of weaknesses. They appear when something else goes wrong at the same time: a server that stops answering, data damaged on the way, two people changing the same file, or an interruption at the wrong moment. In a few of these cases data can be lost or a problem can be missed (findings 1, 3, 4 and 5).
 
-| Area | Basis | Result |
-|---|---|---|
-| Static checks | fmt, clippy (all targets, with and without e2e cfg), cargo-deny, doc | All pass |
-| Offline tests | 1,462 run locally with credentials hidden | All pass |
-| Coverage of s7cmd's own program lines | `lcov.info` | 97.50% (125 of 4,997 not executed) |
-| Data-safety guards | The scenarios in the table above, on a mock server | Behaved as documented; no unrequested write or delete |
-| Robustness | Stalled server, Ctrl-C | No default timeout; `cp`/`mv` not interruptible when stalled |
-| Test-suite hygiene | Reading of all test files | 7 tests can reach AWS; many tests assert exit code only |
-| Secrets | `-vvv` output, `batch-run` logs | Not printed in normal use; printed for misspelled options |
-| Not assessed | Four libraries, live AWS, Linux, Windows | No statement |
+That the code was written by AI does not by itself show that it is good or bad. What can be checked is what the code says and what the program does, and that is what this assessment is based on.
 
-**Rating: 8 out of 10.** The rating is the assessor's judgment of the assessed scope only: s7cmd's own code, tests and observed behavior. Points were deducted for findings 1 to 5. Nothing found justified a lower score, and the unreviewed libraries and the unrun live-AWS suite are the reason the score says nothing about the complete system.
+**What this conclusion does not cover.** The assessor did not observe s7cmd working with the real Amazon S3, did not read all of the four libraries that move and delete the data, and used only macOS. No assessment can prove that software has no defects.
 
-This assessment judged the program by its code and by its observed behavior, neither of which depends on who or what wrote the code.
+**What a user can do about the known weaknesses:**
+
+- Run destructive commands with `--dry-run` first, and end a "folder" name with `/`.
+- Turn on versioning for buckets that hold important data, and keep a separate backup.
+- For data that must not be lost, use `cp`, check the result, and then delete the original, instead of `mv`.
+- In scripts, treat every exit code other than 0 as a problem, including 3, and set `--operation-timeout-milliseconds`.
+- Try the exact commands on unimportant data first.
+
+**Final summary**
+
+| Question | Answer from this assessment |
+|---|---|
+| Does it do what it says? | Yes, in every normal case that was run |
+| Do previews and confirmations protect data? | Yes. One exception: Ctrl-C at the prompt inside `batch-run` (finding 5) |
+| Does it notice damaged data? | Yes, when a checksum or usable ETag exists. With only an ETag, a damaged download is kept and reported as a warning |
+| Does it stop when told to? | Not always: `cp` and `mv` can hang on a silent server |
+| Does it keep secrets out of its logs? | Yes, except misspelled options in `batch-run` |
+| How well is it tested? | All 1,462 offline tests passed; 97.50% of its program lines were executed according to the supplied report; several options have no live-AWS test |
+| What remains unknown? | Behavior on real AWS as seen by the assessor, most of the library code, Linux and Windows |
+
+**Rating: 8 out of 10.** This is the assessor's judgment, not a measurement. It applies to s7cmd's own code and its observed behavior. Points were deducted for findings 1, 3, 4 and 5, and for the gaps in the live-AWS tests. No defect was found that loses data in normal, undisturbed use.
 
 </details>
 
