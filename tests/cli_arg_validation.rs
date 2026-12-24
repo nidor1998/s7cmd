@@ -946,61 +946,36 @@ fn query_or_fragment_directly_after_bucket_name_exits_2() {
     }
 }
 
-// ---- generic env var names must not feed options ----
+// ---- removed env vars are not listed in help ----
 //
-// The upstream args structs give every option an un-prefixed env var named
-// after the flag (`--delete` -> DELETE, `--force` -> FORCE, `--dry-run` ->
-// DRY_RUN). s7cmd clears the env source of the generic names (see
-// `cli::CONFLICT_PRONE_ENV_NAMES`, the same set s3sync, s3util-rs, s3rm-rs
-// and s3ls-rs removed), so an unrelated exported variable can no longer
-// change what a command does.
+// Setting one is an error; see `cli_removed_env.rs`.
 
 #[test]
-fn generic_env_names_are_not_read_by_cp() {
-    // Each value is invalid for the option of the same name, so clap would
-    // exit 2 if it still read the variable. `--dry-run` stops before any
-    // AWS call.
-    let (code, _stdout, stderr) = run(s7cmd_cmd()
-        .args([
-            "cp",
-            "--dry-run",
-            "s3://nonexistent-bucket-for-s7cmd-env-tests/src",
-            "s3://nonexistent-bucket-for-s7cmd-env-tests/dst",
-        ])
-        .env("ACL", "not-an-acl")
-        .env("SSE", "not-an-sse")
-        .env("EXPIRES", "not-a-timestamp")
-        .env("METADATA", "not-metadata")
-        .env("TAGGING", "not=valid=tagging&&")
-        .env("IF_NONE_MATCH", "not-a-bool"));
-    assert_eq!(
-        code,
-        Some(0),
-        "cp must ignore generic env var names; stderr={stderr}"
-    );
-    assert!(stderr.contains("[dry-run]"), "stderr={stderr}");
-}
-
-#[test]
-fn generic_env_names_are_not_listed_in_help() {
-    for (sub, cleared, kept) in [
+fn removed_env_vars_are_not_listed_in_help() {
+    for (sub, removed, kept) in [
         (
             "sync",
-            &["DELETE", "DRY_RUN", "CONTENT_TYPE", "IF_MATCH"][..],
-            "DELETE_EXCLUDED",
+            &["DELETE", "DRY_RUN", "MAX_DELETE", "AWS_CONFIG_FILE"][..],
+            "WORKER_SIZE",
         ),
         (
             "clean",
-            &["FORCE", "DRY_RUN", "BATCH_SIZE"][..],
-            "MAX_DELETE",
+            &["FORCE", "BATCH_SIZE", "MAX_DELETE"][..],
+            "WORKER_SIZE",
         ),
-        ("ls", &["RECURSIVE", "JSON", "SORT"][..], "SHOW_ETAG"),
+        (
+            "ls",
+            &["JSON", "SHOW_ETAG", "STORAGE_CLASS"][..],
+            "TARGET_REGION",
+        ),
+        ("cp", &["SOURCE_VERSION_ID"][..], "STORAGE_CLASS"),
+        ("head-object", &["SOURCE_VERSION_ID"][..], "TARGET_REGION"),
         ("restore", &["DAYS", "TIER", "DRY_RUN"][..], "TARGET_REGION"),
         ("presign", &["EXPIRES_IN"][..], "TARGET_REGION"),
     ] {
         let (code, stdout, stderr) = run(s7cmd_cmd().args([sub, "--help"]));
         assert_eq!(code, Some(0), "{sub} --help failed; stderr={stderr}");
-        for name in cleared {
+        for name in removed {
             assert!(
                 !stdout.contains(&format!("[env: {name}=")),
                 "{sub} --help still lists env var {name}"
@@ -1010,5 +985,42 @@ fn generic_env_names_are_not_listed_in_help() {
             stdout.contains(&format!("[env: {kept}=")),
             "{sub} --help must still list env var {kept}"
         );
+    }
+}
+
+// ---- empty version IDs ----
+
+/// An empty version ID (e.g. from an unset shell variable) must not act on
+/// the current version instead.
+#[test]
+fn empty_version_id_exits_2() {
+    const KEY: &str = "s3://nonexistent-bucket-for-s7cmd-version-id-tests/key";
+    for (args, option) in [
+        (&["rm", "--dry-run", KEY][..], "--source-version-id"),
+        (&["mv", "--dry-run", KEY, KEY], "--source-version-id"),
+        (&["head-object", KEY], "--source-version-id"),
+        (
+            &[
+                "delete-object-annotation",
+                "--dry-run",
+                "--annotation-name",
+                "a",
+                KEY,
+            ],
+            "--target-version-id",
+        ),
+    ] {
+        for empty in [&[option, ""][..], &[&format!("{option}=")]] {
+            let (code, _stdout, stderr) = run(s7cmd_cmd()
+                .args(args)
+                .args(empty)
+                .env("AWS_ENDPOINT_URL", "http://127.0.0.1:9")
+                .env("AWS_MAX_ATTEMPTS", "1"));
+            assert_eq!(code, Some(2), "{args:?} {empty:?}: {stderr}");
+            assert!(
+                stderr.contains(&format!("a value is required for '{option}")),
+                "{args:?} {empty:?}: {stderr}"
+            );
+        }
     }
 }

@@ -455,9 +455,10 @@ pub fn cli_command() -> clap::Command {
     // serially, before any AWS work begins. Cache and clone instead — the
     // mutations below are idempotent and don't depend on inputs, so the
     // cached tree is reusable across all callers.
-    static CACHED: LazyLock<clap::Command> = LazyLock::new(build_cli_command);
-    CACHED.clone()
+    CLI_COMMAND.clone()
 }
+
+static CLI_COMMAND: LazyLock<clap::Command> = LazyLock::new(build_cli_command);
 
 fn build_cli_command() -> clap::Command {
     // Cap help-text wrap width so long flag descriptions stay readable on
@@ -489,7 +490,9 @@ fn build_cli_command() -> clap::Command {
             // the top-level `s7cmd --version`; drop the per-subcommand flag
             // so every subcommand behaves like `cp` (no `--version`).
             let sub = sub.version(None::<&'static str>).disable_version_flag(true);
-            let sub = clear_conflict_prone_env(sub);
+            let sub = correct_help_headings(sub);
+            let sub = clear_removed_env(sub);
+            let sub = reject_empty_version_ids(sub);
             hide_credential_env_values(sub)
         });
     }
@@ -665,37 +668,33 @@ where
     rewritten_any.then_some(rewritten)
 }
 
-/// Environment variable names that s7cmd does not read, although the
-/// pinned upstream args structs declare them with clap's `env` attribute.
+/// Environment variables that were read into the options (or the positional
+/// argument) of the same name in v1.12.0 or earlier. They are not read, and
+/// it is an error if one is set (see [`check_removed_env_vars`]).
 ///
-/// Upstream derives each env name from the flag name with no prefix, so
-/// `--delete` reads `DELETE`, `--force` reads `FORCE`, `--dry-run` reads
-/// `DRY_RUN`. Names this generic are routinely exported for unrelated
-/// purposes (a shell, a CI system, another tool), and an ambient one
-/// silently changes what a command does: `FORCE=true s7cmd clean` skips the
-/// confirmation prompt, `DELETE=true s7cmd sync` deletes target objects,
-/// `DRY_RUN=true` turns a command into a no-op that still exits 0.
+/// Only the options in the AWS Configuration, Source Options, Target Options,
+/// Performance, Encryption, Tracing/Logging, Retry Options and Timeout
+/// Options sections of `--help` are read from the environment. The others
+/// decide what is transferred, verified, listed or deleted, so a variable
+/// set for an unrelated purpose must not change them. Ignoring the variables
+/// silently would be as bad: without `MAX_DELETE` or `FILTER_EXCLUDE_REGEX`,
+/// `sync` and `clean` may delete more objects than before.
 ///
-/// The list is exactly the set the four libraries removed from their own
-/// derives ("Remove env vars that conflict with common environment variable
-/// names"; unreleased after s3sync 1.65.0, s3util-rs 1.12.2, s3rm-rs 1.8.0
-/// and s3ls-rs 1.4.3), so s7cmd and the standalone tools agree:
+/// The list is the union of the ones in s3sync, s3util-rs, s3rm-rs and
+/// s3ls-rs (unreleased after 1.66.0, 1.13.0, 1.9.0 and 1.5.0). s7cmd and the
+/// standalone tools agree, except that `DISABLE_STALLED_STREAM_PROTECTION` is
+/// also rejected by `clean` and `ls`, while s3rm and s3ls still read it:
+/// s7cmd treats the option the same in every subcommand. The pinned releases
+/// still declare most of the variables with clap's `env` attribute, which
+/// [`clear_removed_env`] clears.
 ///
-/// - s3sync: `DRY_RUN`, `DELETE`, `IF_MATCH`, `IF_NONE_MATCH`,
-///   `CONTENT_TYPE`, `CONTENT_ENCODING`, `CONTENT_LANGUAGE`,
-///   `CONTENT_DISPOSITION`, `CACHE_CONTROL`, `EXPIRES`, `METADATA`,
-///   `TAGGING`, `ACL`, `SSE`
-/// - s3util-rs: the s3sync names it shares, plus `EXPIRES_IN`, `DAYS`,
-///   `TIER`, `POLICY`
-/// - s3rm-rs: `DRY_RUN`, `FORCE`, `BATCH_SIZE`, `IF_MATCH`
-/// - s3ls-rs: `RECURSIVE`, `MAX_DEPTH`, `SORT`, `REVERSE`, `HEADER`,
-///   `JSON`, `TSV`
-///
-/// Every other option is still read from its environment variable. Once
-/// the pins move to releases that carry the upstream change, this pass is
-/// an idempotent no-op kept as a guard, like `hide_credential_env_values`.
-pub const CONFLICT_PRONE_ENV_NAMES: &[&str] = &[
+/// `STORAGE_CLASS` applies only to `ls` (see [`is_removed_env_var`]).
+/// `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` are not included,
+/// because the AWS SDK still reads them.
+const REMOVED_ENV_VARS: &[&str] = &[
+    // Not read since v1.12.0 or earlier.
     "ACL",
+    "AUTO_COMPLETE_SHELL",
     "BATCH_SIZE",
     "CACHE_CONTROL",
     "CONTENT_DISPOSITION",
@@ -722,27 +721,260 @@ pub const CONFLICT_PRONE_ENV_NAMES: &[&str] = &[
     "TAGGING",
     "TIER",
     "TSV",
+    // Read up to v1.12.0.
+    "ADDITIONAL_CHECKSUM_ALGORITHM",
+    "ALLOW_LUA_OS_LIBRARY",
+    "ALLOW_LUA_UNSAFE_VM",
+    "ANNOTATION_NAME",
+    "ANNOTATION_PAYLOAD",
+    "ANNOTATION_PREFIX",
+    "AUTO_CHUNKSIZE",
+    "BUCKET_LOGGING_STATUS",
+    "BUCKET_NAMESPACE",
+    "BUCKET_NAME_PREFIX",
+    "CHECK_ADDITIONAL_CHECKSUM",
+    "CHECK_ETAG",
+    "CHECK_MTIME_AND_ADDITIONAL_CHECKSUM",
+    "CHECK_MTIME_AND_ETAG",
+    "CHECK_SIZE",
+    "COPY_SOURCE_IF_MATCH",
+    "CORS_CONFIGURATION",
+    "CREATE_BUCKET_CONFIGURATION",
+    "DELETE_ALL_VERSIONS",
+    "DELETE_EXCLUDED",
+    "DISABLE_ADDITIONAL_CHECKSUM_VERIFY",
+    "DISABLE_CHECK_ANNOTATION_ETAG",
+    "DISABLE_CONTENT_MD5_HEADER",
+    "DISABLE_DEFAULT_CHECKSUM",
+    "DISABLE_ETAG_VERIFY",
+    "DISABLE_EXPRESS_ONE_ZONE_ADDITIONAL_CHECKSUM",
+    "DISABLE_MULTIPART_SOURCE_IF_MATCH",
+    "DISABLE_MULTIPART_VERIFY",
+    "DISABLE_PAYLOAD_SIGNING",
+    "DISABLE_STALLED_STREAM_PROTECTION",
+    "DISABLE_TAGGING",
+    "ENABLE_ADDITIONAL_CHECKSUM",
+    "ENABLE_SYNC_OBJECT_ANNOTATIONS",
+    "ENABLE_VERSIONING",
+    "EVENT_CALLBACK_LUA_SCRIPT",
+    "FILTER_CALLBACK_LUA_SCRIPT",
+    "FILTER_DELETE_MARKER_ONLY",
+    "FILTER_EXCLUDE_CONTENT_TYPE_REGEX",
+    "FILTER_EXCLUDE_METADATA_REGEX",
+    "FILTER_EXCLUDE_REGEX",
+    "FILTER_EXCLUDE_TAG_REGEX",
+    "FILTER_INCLUDE_CONTENT_TYPE_REGEX",
+    "FILTER_INCLUDE_METADATA_REGEX",
+    "FILTER_INCLUDE_REGEX",
+    "FILTER_INCLUDE_TAG_REGEX",
+    "FILTER_LARGER_SIZE",
+    "FILTER_MTIME_AFTER",
+    "FILTER_MTIME_BEFORE",
+    "FILTER_SMALLER_SIZE",
+    "FULL_OBJECT_CHECKSUM",
+    "HEAD_EACH_TARGET",
+    "HIDE_DELETE_MARKERS",
+    "HUMAN_READABLE",
+    "IF_NOT_EXISTS",
+    "IGNORE_GLACIER_WARNINGS",
+    "IGNORE_SYMLINKS",
+    "KEEP_LATEST_ONLY",
+    "LIFECYCLE_CONFIGURATION",
+    "LIST_ALL_VERSIONS",
+    "LIST_EXPRESS_ONE_ZONE_BUCKETS",
+    "LUA_CALLBACK_TIMEOUT",
+    "LUA_CALLBACK_TIMEOUT_MILLISECONDS",
+    "LUA_VM_MEMORY_LIMIT",
+    "MAX_DELETE",
+    "MAX_KEYS",
+    "MULTIPART_CHUNKSIZE",
+    "MULTIPART_THRESHOLD",
+    "NOTIFICATION_CONFIGURATION",
+    "NO_FAIL_ON_VERIFY_ERROR",
+    "NO_GUESS_MIME_TYPE",
+    "NO_SORT",
+    "NO_SYNC_SYSTEM_METADATA",
+    "NO_SYNC_USER_DEFINED_METADATA",
+    "ONE_LINE",
+    "POINT_IN_TIME",
+    "POLICY_ONLY",
+    "PREPROCESS_CALLBACK_LUA_SCRIPT",
+    "PUBLIC_ACCESS_BLOCK_CONFIGURATION",
+    "PUT_LAST_MODIFIED_METADATA",
+    "RAW_OUTPUT",
+    "REMOVE_MODIFIED_FILTER",
+    "REPLICATION_CONFIGURATION",
+    "REPORT_ANNOTATIONS_SYNC_STATUS",
+    "REPORT_METADATA_SYNC_STATUS",
+    "REPORT_SYNC_STATUS",
+    "REPORT_TAGGING_SYNC_STATUS",
+    "SERVER_SIDE_COPY",
+    "SERVER_SIDE_ENCRYPTION_CONFIGURATION",
+    "SHOW_BUCKET_ARN",
+    "SHOW_CHECKSUM_ALGORITHM",
+    "SHOW_CHECKSUM_TYPE",
+    "SHOW_ETAG",
+    "SHOW_IS_LATEST",
+    "SHOW_LOCAL_TIME",
+    "SHOW_NO_PROGRESS",
+    "SHOW_OBJECTS_ONLY",
+    "SHOW_OWNER",
+    "SHOW_PROGRESS",
+    "SHOW_RELATIVE_PATH",
+    "SHOW_RESTORE_STATUS",
+    "SHOW_STORAGE_CLASS",
+    "SKIP_EXISTING",
+    "SOURCE_IF_MATCH",
+    "SOURCE_IF_NONE_MATCH",
+    "SOURCE_VERSION_ID",
+    "STORAGE_CLASS",
+    "SUMMARIZE",
+    "SYNC_LATEST_OBJECT_ANNOTATIONS",
+    "SYNC_LATEST_TAGGING",
+    "TARGET_IF_MATCH",
+    "TARGET_IF_NONE_MATCH",
+    "TARGET_VERSION_ID",
+    "TRANSITION_DEFAULT_MINIMUM_OBJECT_SIZE",
+    "WARN_AS_ERROR",
+    "WEBSITE_CONFIGURATION",
+    "WEBSITE_REDIRECT",
 ];
 
-/// Clear the env source of every argument whose env var name is in
-/// [`CONFLICT_PRONE_ENV_NAMES`], so the value can only come from the
-/// command line. clap then also stops printing `[env: NAME=]` for it.
+/// Environment variables that the AWS SDK reads itself, with `~` expanded
+/// and a missing file ignored. The pinned releases also read them into the
+/// options of the same name, whose path is used as is.
+const SDK_FILE_ENV_VARS: &[&str] = &["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"];
+
+/// Whether `name` is a removed environment variable of `subcommand`.
+///
+/// `--storage-class` is a Target Options option of `sync`, `cp` and `mv`,
+/// which is still read from the environment, but a filter of `ls`.
+fn is_removed_env_var(subcommand: &str, name: &str) -> bool {
+    REMOVED_ENV_VARS.contains(&name) && (name != "STORAGE_CLASS" || subcommand == "ls")
+}
+
+/// The name of the environment variable of `arg`: the one clap derives from
+/// the id, except for the options of `ls` that s3ls-rs names explicitly.
+/// Unlike `Arg::get_env`, it is available without an env source as well.
+fn env_var_name(arg: &clap::Arg) -> String {
+    match arg.get_id().as_str() {
+        "all_versions" => "LIST_ALL_VERSIONS".to_string(),
+        "human" => "HUMAN_READABLE".to_string(),
+        "summary" => "SUMMARIZE".to_string(),
+        id => id.to_ascii_uppercase(),
+    }
+}
+
+/// Clear the env source of every argument that is not read from the
+/// environment, so the value can only come from the command line. clap then
+/// also stops printing `[env: NAME=]` for it.
 ///
 /// Uses `mut_args` (in place), not `mut_arg`: `mut_arg` removes the arg and
 /// re-appends it, and clap numbers positionals by their order in the list.
-/// Some listed names belong to positionals (`put-bucket-policy <POLICY>`),
+/// Some of the names belong to positionals (`put-bucket-policy <POLICY>`),
 /// which would otherwise land behind the hidden `[SHELL]` positional.
-fn clear_conflict_prone_env(sub: clap::Command) -> clap::Command {
+fn clear_removed_env(sub: clap::Command) -> clap::Command {
+    let subcommand = sub.get_name().to_string();
     sub.mut_args(|a| {
-        let listed = a
-            .get_env()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| CONFLICT_PRONE_ENV_NAMES.contains(&e));
-        if listed {
+        let name = env_var_name(&a);
+        if is_removed_env_var(&subcommand, &name) || SDK_FILE_ENV_VARS.contains(&name.as_str()) {
             a.env(None::<&'static str>)
         } else {
             a
         }
+    })
+}
+
+/// Return an error if a removed environment variable of an option of the
+/// matched subcommand is set, whatever its value is.
+///
+/// The variables of the options the subcommand does not have are accepted,
+/// because it never read them. Values are not included in the error, because
+/// they may be sensitive.
+#[allow(dead_code)] // used from main.rs / batch_run; cli_routing test includes this file directly
+pub fn check_removed_env_vars(matches: &clap::ArgMatches) -> Result<(), String> {
+    match matches
+        .subcommand_name()
+        .and_then(|name| CLI_COMMAND.find_subcommand(name))
+    {
+        Some(sub) => check_removed_env_vars_of(sub, |name| std::env::var_os(name).is_some()),
+        None => Ok(()),
+    }
+}
+
+/// [`check_removed_env_vars`] for a command line that clap rejected with
+/// `error`: the variable may have supplied the argument that is missing now.
+///
+/// There are no matches then, so the subcommand is found by a second parse
+/// that ignores usage errors. `--help` and `--version` are not errors.
+#[allow(dead_code)] // used from main.rs / batch_run; cli_routing test includes this file directly
+pub fn check_removed_env_vars_after_error<T>(argv: &[T], error: &clap::Error) -> Result<(), String>
+where
+    T: AsRef<std::ffi::OsStr>,
+{
+    if !error.use_stderr() {
+        return Ok(());
+    }
+    match cli_command()
+        .ignore_errors(true)
+        .try_get_matches_from(argv.iter().map(AsRef::as_ref))
+    {
+        Ok(matches) => check_removed_env_vars(&matches),
+        Err(_) => Ok(()),
+    }
+}
+
+fn check_removed_env_vars_of(
+    sub: &clap::Command,
+    is_set: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let specified: Vec<String> = sub
+        .get_arguments()
+        .map(|arg| (env_var_name(arg), arg))
+        .filter(|(name, _)| is_removed_env_var(sub.get_name(), name) && is_set(name))
+        .map(|(name, arg)| match arg.get_long() {
+            Some(long) => format!("  {name} (--{long})"),
+            // Its long name is cleared: only the top-level option remains.
+            None if name == "AUTO_COMPLETE_SHELL" => format!("  {name} (--auto-complete-shell)"),
+            None => format!("  {name} (<{name}>)"),
+        })
+        .collect();
+
+    if specified.is_empty() {
+        return Ok(());
+    }
+
+    Err(format!(
+        "the following environment variables are no longer supported:\n{}\n\n\
+         Unset them, and specify the options on the command line instead if needed.\n",
+        specified.join("\n")
+    ))
+}
+
+/// Move the options that some subcommands list in another section of `--help`
+/// than `sync`, `cp` and `mv` do, so that the section tells whether an option
+/// is read from the environment. s3util-rs has the same change (unreleased
+/// after 1.13.0); s3rm-rs and s3ls-rs do not.
+fn correct_help_headings(sub: clap::Command) -> clap::Command {
+    sub.mut_args(|a| match a.get_id().as_str() {
+        "disable_stalled_stream_protection" => a.help_heading("Advanced"),
+        "source_sse_c" | "source_sse_c_key" | "source_sse_c_key_md5" => {
+            a.help_heading("Encryption")
+        }
+        _ => a,
+    })
+}
+
+/// Reject an empty `--source-version-id` / `--target-version-id` (e.g. from an
+/// unset shell variable): `rm` and others would act on the current version
+/// instead of the intended one. s3util-rs has the same change (unreleased
+/// after 1.13.0).
+fn reject_empty_version_ids(sub: clap::Command) -> clap::Command {
+    sub.mut_args(|a| match a.get_id().as_str() {
+        "source_version_id" | "target_version_id" => {
+            a.value_parser(clap::builder::NonEmptyStringValueParser::new())
+        }
+        _ => a,
     })
 }
 
@@ -997,50 +1229,159 @@ mod tests {
         assert!(parse_parallel("-1").is_err());
     }
 
-    /// No argument of any subcommand may still read a name listed in
-    /// `CONFLICT_PRONE_ENV_NAMES` from the environment.
+    /// The sections of `--help` whose options are read from the environment.
+    const ENV_SECTIONS: &[&str] = &[
+        "AWS Configuration",
+        "Source Options",
+        "Target Options",
+        "Performance",
+        "Encryption",
+        "Tracing/Logging",
+        "Retry Options",
+        "Timeout Options",
+    ];
+
+    /// Only the options in `ENV_SECTIONS` are read from the
+    /// environment, and an option that is not must be rejected when its
+    /// variable is set, unless it never was read.
     #[test]
-    fn conflict_prone_env_names_are_cleared_in_every_subcommand() {
-        let cmd = cli_command();
-        for sub in cmd.get_subcommands() {
+    fn only_options_of_allowed_sections_are_read_from_env() {
+        const NEVER_REJECTED: &[&str] = &[
+            // Read by the AWS SDK.
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            // Not read since before the variables were rejected.
+            "SOURCE",
+            "TARGET",
+            // Never read.
+            "ALLOW_BOTH_LOCAL_STORAGE",
+            "BUCKET_OWNER",
+            "ENABLED",
+            "OUTFILE",
+            "QUIET",
+            "REQUESTER",
+            "SUSPENDED",
+            "VERBOSE",
+        ];
+
+        for sub in cli_command().get_subcommands() {
+            // None of its options was ever read from the environment.
+            if sub.get_name() == "batch-run" {
+                assert!(sub.get_arguments().all(|a| a.get_env().is_none()));
+                continue;
+            }
             for arg in sub.get_arguments() {
-                if let Some(env) = arg.get_env().and_then(|e| e.to_str()) {
+                let path = format!("{} --{}", sub.get_name(), arg.get_id());
+                let name = env_var_name(arg);
+                let removed = is_removed_env_var(sub.get_name(), &name);
+                match arg.get_env() {
+                    Some(env) => {
+                        assert_eq!(env, name.as_str(), "{path}");
+                        assert!(!removed, "{path} is read from {name}");
+                        let section = arg.get_help_heading().unwrap_or_default();
+                        assert!(ENV_SECTIONS.contains(&section), "{path}: {section}");
+                    }
+                    None => assert!(
+                        removed || NEVER_REJECTED.contains(&name.as_str()),
+                        "{path}: {name} is ignored without an error"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Every option in the sections that are read keeps its variable, except
+    /// the documented ones: the pass must not clear more than intended.
+    #[test]
+    fn options_of_allowed_sections_stay_env_backed() {
+        const EXCEPTIONS: &[&str] = &[
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "BATCH_SIZE",
+            "DISABLE_STALLED_STREAM_PROTECTION",
+            "SSE",
+        ];
+        let built = cli_command();
+        let raw = Cli::command();
+        for sub in raw.get_subcommands() {
+            let built_sub = built.find_subcommand(sub.get_name()).unwrap();
+            for arg in sub.get_arguments().filter(|a| a.get_env().is_some()) {
+                let section = arg.get_help_heading().unwrap_or_default();
+                let name = env_var_name(arg);
+                let expected =
+                    ENV_SECTIONS.contains(&section) && !EXCEPTIONS.contains(&name.as_str());
+                if expected {
+                    let built_arg = built_sub
+                        .get_arguments()
+                        .find(|a| a.get_id() == arg.get_id())
+                        .unwrap();
                     assert!(
-                        !CONFLICT_PRONE_ENV_NAMES.contains(&env),
-                        "{} --{}: still reads `{env}` from the environment",
-                        sub.get_name(),
-                        arg.get_id()
+                        built_arg.get_env().is_some(),
+                        "{}: {name} is no longer read",
+                        sub.get_name()
                     );
                 }
             }
         }
     }
 
-    /// Until the pins carry the upstream removal, every listed name matches
-    /// an env-backed arg in the unmodified tree — which proves the pass is
-    /// what clears them. After the pins move, none match and the pass is a
-    /// guard only. A mix means the list has drifted from upstream.
+    /// Every subcommand that has a version ID option rejects an empty value.
     #[test]
-    fn conflict_prone_env_names_match_upstream_all_or_none() {
-        let raw = Cli::command();
-        let upstream: std::collections::HashSet<String> = raw
-            .get_subcommands()
-            .flat_map(|s| s.get_arguments())
-            .filter_map(|a| a.get_env().and_then(|e| e.to_str()).map(str::to_string))
-            .collect();
-        let present: Vec<&str> = CONFLICT_PRONE_ENV_NAMES
-            .iter()
-            .copied()
-            .filter(|n| upstream.contains(*n))
-            .collect();
-        assert!(
-            present.is_empty() || present.len() == CONFLICT_PRONE_ENV_NAMES.len(),
-            "only some listed names are upstream env var names: {present:?}"
-        );
-        assert!(
-            CONFLICT_PRONE_ENV_NAMES.windows(2).all(|w| w[0] < w[1]),
-            "CONFLICT_PRONE_ENV_NAMES must be sorted and unique"
-        );
+    fn empty_version_id_is_rejected_in_every_subcommand() {
+        let mut checked = 0;
+        for sub in cli_command().get_subcommands() {
+            for arg in sub.get_arguments() {
+                if !arg.get_id().as_str().ends_with("version_id") {
+                    continue;
+                }
+                let option = format!("--{}", arg.get_long().unwrap());
+                let error = cli_command()
+                    .try_get_matches_from(["s7cmd", sub.get_name(), &option, ""])
+                    .unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::InvalidValue,
+                    "{} {option}: {error}",
+                    sub.get_name()
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn no_removed_env_var_is_accepted() {
+        for sub in cli_command().get_subcommands() {
+            assert_eq!(check_removed_env_vars_of(sub, |_| false), Ok(()));
+        }
+    }
+
+    /// Every listed name must belong to an option, so an option renamed
+    /// upstream cannot slip out of the check.
+    #[test]
+    fn each_removed_env_var_is_rejected() {
+        let cmd = cli_command();
+        for name in REMOVED_ENV_VARS {
+            let errors: Vec<String> = cmd
+                .get_subcommands()
+                .filter_map(|sub| check_removed_env_vars_of(sub, |env| env == *name).err())
+                .collect();
+            assert!(!errors.is_empty(), "no subcommand rejects {name}");
+            for error in errors {
+                assert!(error.contains(&format!("  {name} (")), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn storage_class_env_var_is_rejected_only_by_ls() {
+        let cmd = cli_command();
+        for (name, rejected) in [("ls", true), ("sync", false), ("cp", false), ("mv", false)] {
+            let sub = cmd.find_subcommand(name).unwrap();
+            let result = check_removed_env_vars_of(sub, |env| env == "STORAGE_CLASS");
+            assert_eq!(result.is_err(), rejected, "{name}");
+        }
     }
 
     /// Clearing an env source must not move a positional: clap numbers
@@ -1308,30 +1649,5 @@ mod tests {
         assert_eq!(rewrite(&["s7cmd", "no-such-command", EXPRESS_AP_ARN]), None);
         assert_eq!(rewrite(&[EXPRESS_AP_ARN]), None);
         assert_eq!(rewrite(&[] as &[&str]), None);
-    }
-
-    /// The names that are specific enough to keep must stay env-backed: the
-    /// pass must not strip more than the list.
-    #[test]
-    fn specific_env_names_stay_env_backed() {
-        let cmd = cli_command();
-        for (sub_name, env) in [
-            ("sync", "SOURCE_REGION"),
-            ("sync", "TARGET_ENDPOINT_URL"),
-            ("sync", "DELETE_EXCLUDED"),
-            ("sync", "WORKER_SIZE"),
-            ("cp", "STORAGE_CLASS"),
-            ("ls", "MAX_KEYS"),
-            ("cp", "MULTIPART_CHUNKSIZE"),
-            ("clean", "FILTER_INCLUDE_REGEX"),
-            ("ls", "AWS_CONFIG_FILE"),
-        ] {
-            let sub = cmd.find_subcommand(sub_name).unwrap();
-            assert!(
-                sub.get_arguments()
-                    .any(|a| a.get_env().and_then(|e| e.to_str()) == Some(env)),
-                "{sub_name}: `{env}` is no longer env-backed"
-            );
-        }
     }
 }

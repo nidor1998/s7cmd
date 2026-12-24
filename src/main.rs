@@ -79,7 +79,12 @@ async fn run() -> ExitCode {
     // pinned libraries do not apply are passed on as options (see
     // `profile_settings`).
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let matches = profile_settings::try_get_matches(&argv).unwrap_or_else(|e| e.exit());
+    let matches = profile_settings::try_get_matches(&argv).unwrap_or_else(|e| {
+        if let Err(removed) = cli::check_removed_env_vars_after_error(&argv, &e) {
+            let _ = removed_env_vars_error(removed).print();
+        }
+        e.exit()
+    });
     let cli_args = match Cli::from_arg_matches(&matches) {
         Ok(c) => c,
         // Errors raised by `FromArgMatches` (e.g. `s7cmd sync` with no
@@ -89,6 +94,9 @@ async fn run() -> ExitCode {
         // against the matched subcommand so the output matches a normal
         // clap parse error.
         Err(e) => {
+            if let Err(removed) = cli::check_removed_env_vars(&matches) {
+                let _ = removed_env_vars_error(removed).print();
+            }
             let mut cmd = match matches.subcommand_name() {
                 Some(name) => cli::subcommand_for_error(name),
                 None => cli_command(),
@@ -106,6 +114,10 @@ async fn run() -> ExitCode {
         return print_completion_script(shell);
     }
 
+    if let Err(e) = cli::check_removed_env_vars(&matches) {
+        removed_env_vars_error(e).exit();
+    }
+
     // arg_required_else_help on the Cli ensures we always have a command
     // by this point — but the type is Option<Cmd>, so unwrap explicitly.
     let command = cli_args
@@ -116,6 +128,10 @@ async fn run() -> ExitCode {
 
     let exit_code = dispatch::dispatch(command).await;
     ExitCode::from(exit_code as u8)
+}
+
+fn removed_env_vars_error(message: String) -> clap::Error {
+    clap::Error::raw(clap::error::ErrorKind::ValueValidation, message)
 }
 
 /// Render the shell-completion script for `shell` and print it pipe-safely.
