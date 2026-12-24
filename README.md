@@ -641,6 +641,27 @@ automatically (the bar would interleave with JSON output).
 `--no-progress` and `--no-summary` are independent — each controls
 only its own visual element; pass both for fully clean output.
 
+## Environment variables
+
+Only the options in the following sections of `s7cmd <command> --help`
+are also read from an environment variable of the same name (for
+example `--worker-size` ↔ `WORKER_SIZE`): AWS Configuration, Source
+Options, Target Options, Performance, Encryption, Tracing/Logging,
+Retry Options, and Timeout Options (except `--sse`,
+`clean --batch-size`, `--aws-config-file`, and
+`--aws-shared-credentials-file`). An option on the command line takes
+precedence. `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` are
+read by the AWS SDK. The options of `batch-run` itself are not read
+from environment variables.
+
+The other options must be specified on the command line, so that a
+variable set for another purpose cannot change what s7cmd does. If a
+variable that was supported in v1.12.0 or earlier but no longer is
+(e.g. `DELETE`, `MAX_DELETE`, `FILTER_EXCLUDE_REGEX`) is set for an
+option of the command, s7cmd exits with an error (exit code `2`), so
+that it is not silently ignored. Unset it for s7cmd if another tool
+needs it, e.g. `env -u DELETE s7cmd ...`.
+
 ## Proxy support
 
 s7cmd respects the standard proxy environment variables

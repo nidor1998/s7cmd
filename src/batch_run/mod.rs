@@ -31,12 +31,28 @@ use executor::{DispatchFn, ExecutorOptions, Interrupt, PreparedLine, resolve_wor
 ///
 /// Direct `Cli::try_parse_from` would skip that mutation and reintroduce
 /// the panic. All batch-run line parsing should go through this helper.
-fn parse_line_argv(argv: &[String]) -> clap::error::Result<Cli> {
+///
+/// The error is the single-line reason to report. As on the command line, a
+/// line is also rejected if a removed environment variable of an option of
+/// its subcommand is set. If the line is invalid as well, the reason has both.
+fn parse_line_argv(argv: &[String]) -> std::result::Result<Cli, String> {
     // Same rewrites as `main.rs`: an access point for directory buckets
     // given as an ARN is passed on as the access point name, and the
     // settings of the AWS profile are passed on as options.
-    let matches = crate::profile_settings::try_get_matches(argv)?;
-    Cli::from_arg_matches(&matches)
+    let summarize = |e: clap::Error| clap_error_summary(&e.to_string()).to_string();
+    let with_removed = |removed: std::result::Result<(), String>, e: clap::Error| match removed {
+        Ok(()) => summarize(e),
+        Err(removed) => format!("{} {}", flatten(&removed), summarize(e)),
+    };
+    let matches = crate::profile_settings::try_get_matches(argv)
+        .map_err(|e| with_removed(crate::cli::check_removed_env_vars_after_error(argv, &e), e))?;
+    let removed = crate::cli::check_removed_env_vars(&matches);
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => return Err(with_removed(removed, e)),
+    };
+    removed.map_err(|e| flatten(&e))?;
+    Ok(cli)
 }
 
 pub async fn run(args: BatchRunArgs) -> i32 {
@@ -160,15 +176,13 @@ fn check_format_lines<R: BufRead>(mut reader: R, source: &str) -> bool {
         };
         let cli = match parse_line_argv(&argv) {
             Ok(c) => c,
-            Err(e) => {
-                let s = e.to_string();
+            Err(reason) => {
                 tracing::error!(
                     source = source,
                     line = line_no,
                     event = "invalid",
                     invalid_kind = "parse",
-                    reason =
-                        redact::redact_reason(clap_error_summary(&s), line.trim_end()).as_ref(),
+                    reason = redact::redact_reason(&reason, line.trim_end()).as_ref(),
                     raw = redact::redact_secrets(line.trim_end()).as_ref(),
                     "line invalid",
                 );
@@ -900,15 +914,8 @@ fn build_prepared_kind(
         }
         parser::ParsedLineKind::Ok(argv) => argv,
     };
-    let cli = parse_line_argv(&argv).map_err(|e| {
-        let s = e.to_string();
-        // Reason is the clap summary only; line_no and raw are attached
-        // at log time as structured fields.
-        (
-            executor::InvalidKind::Parse,
-            clap_error_summary(&s).to_string(),
-        )
-    })?;
+    // line_no and raw are attached at log time as structured fields.
+    let cli = parse_line_argv(&argv).map_err(|reason| (executor::InvalidKind::Parse, reason))?;
     let cmd = cli
         .command
         .ok_or_else(|| (executor::InvalidKind::Empty, "empty command".to_string()))?;

@@ -62,7 +62,8 @@ pub(super) enum SelfMoveCheck {
 ///   delete removes only the copied version, so nothing is destroyed. The
 ///   `null` pseudo-version is excluded — on an unversioned or suspended
 ///   bucket the copy overwrites the `null` version itself, and the delete
-///   would then remove the object the copy just wrote.
+///   would then remove the object the copy just wrote. An empty version ID
+///   is excluded as well, as it names no version.
 ///
 /// Names alone cannot always settle the question. Equal keys with either
 /// - the same bucket name on endpoints that are not provably the same
@@ -98,7 +99,7 @@ fn check_not_self_move(config: &Config) -> Result<SelfMoveCheck> {
     if config
         .version_id
         .as_deref()
-        .is_some_and(|version_id| version_id != "null")
+        .is_some_and(|version_id| !version_id.is_empty() && version_id != "null")
     {
         return Ok(SelfMoveCheck::Distinct);
     }
@@ -875,6 +876,15 @@ mod tests {
     fn self_move_with_null_pseudo_version_is_still_rejected() {
         let mut config = self_move_shaped_config();
         config.version_id = Some("null".to_string());
+
+        assert!(check_not_self_move(&config).is_err());
+    }
+
+    /// An empty version ID names no version, so nothing exempts the move.
+    #[test]
+    fn self_move_with_empty_version_id_is_still_rejected() {
+        let mut config = self_move_shaped_config();
+        config.version_id = Some(String::new());
 
         assert!(check_not_self_move(&config).is_err());
     }

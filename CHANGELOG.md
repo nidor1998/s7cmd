@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- [Breaking change] Only the options in the following sections of `--help` are now read from environment variables:
+  AWS Configuration, Source Options, Target Options, Performance, Encryption, Tracing/Logging, Retry Options and
+  Timeout Options (except `--sse`, `clean --batch-size`, `--aws-config-file` and `--aws-shared-credentials-file`). A
+  variable set for an unrelated purpose could silently change what s7cmd transfers, lists, verifies or deletes, or run a
+  Lua script. Set the other options on the command line instead.
+    - s7cmd now exits with an error (exit code `2`) if a variable that is no longer read is set, whatever its value is,
+      even if the option is also specified on the command line. Ignoring it could make s7cmd transfer or delete more
+      objects than before (e.g. without `MAX_DELETE` or `FILTER_EXCLUDE_REGEX`). The error lists the variables to unset
+      and the corresponding options.
+    - This includes the variables that v1.12.0 already ignored (e.g. `DRY_RUN`, `DELETE`, `FORCE`, `CONTENT_TYPE`,
+      `AUTO_COMPLETE_SHELL`). Their names are generic, so unset them for s7cmd (e.g. `env -u DELETE s7cmd ...`) if
+      another tool needs them.
+    - Each subcommand checks only the variables of its own options: `MAX_DELETE` is rejected by `sync` and `clean`, but
+      not by `cp`. `STORAGE_CLASS` is rejected by `ls`, where it is a filter, but still read by `sync`, `cp` and `mv`.
+      In a `batch-run` script, a line whose subcommand rejects a variable fails with exit code `2`.
+    - `RUST_LOG` and the environment variables of the AWS SDK (e.g. `AWS_PROFILE`) are not affected.
+    - `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE` are no longer read into `--aws-config-file` /
+      `--aws-shared-credentials-file`. The AWS SDK still reads them, as the AWS CLI does: `~` is expanded, and a missing
+      file is ignored.
+- `--help` now lists `--disable-stalled-stream-protection` under Advanced in every subcommand, and the SSE-C options of
+  `head-object` under Encryption, as `sync`, `cp` and `mv` did.
+- [Breaking change] An empty `--source-version-id` or `--target-version-id` (e.g. from an unset shell variable) is now
+  rejected with exit code `2`. Previously, `rm` could delete the current version instead of the intended one, and `mv`
+  of an object onto itself skipped the self-move check and could delete the only copy. Omit the option to use the
+  current version.
+
 ## [1.12.0] - 2026-12-22
 
 Brings in s3sync 1.66.0, s3util-rs 1.13.0, s3rm-rs 1.9.0 and s3ls-rs 1.5.0: `sync`, `cp` and `mv` now use an
