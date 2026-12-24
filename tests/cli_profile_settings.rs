@@ -292,3 +292,39 @@ fn mv_onto_itself_through_two_profiles_with_one_endpoint_is_rejected() {
     );
     assert!(server.requests().is_empty(), "{:?}", server.requests());
 }
+
+/// The custom files are read without a profile option as well (every
+/// library), with the profile the AWS SDK uses.
+#[test]
+fn custom_files_are_used_without_a_profile_option() {
+    let target_dir = tempfile::tempdir().unwrap();
+    let target_dir = target_dir.path().to_str().unwrap();
+    for (args, paths) in [
+        (&["head-bucket"][..], &["s3://mock-bucket"][..]),
+        (&["ls"], &["s3://mock-bucket/"]),
+        (&["clean", "--force"], &["s3://mock-bucket/prefix/"]),
+        (&["sync"], &["s3://mock-bucket/", target_dir]),
+    ] {
+        let server = MockS3Server::start(vec![MockResponse::new(200, EMPTY_LIST_XML)]);
+        let files = ProfileFiles::new(&[("mock", &server.endpoint_url())]);
+
+        let mut cmd = s7cmd_cmd();
+        cmd.env("AWS_PROFILE", "mock")
+            .args(args)
+            .args(files.args())
+            .args(paths);
+        let (code, stdout, stderr) = run(&mut cmd);
+
+        assert_eq!(
+            code,
+            Some(0),
+            "{args:?}: stdout: {stdout}; stderr: {stderr}"
+        );
+        let method = if args == ["head-bucket"] {
+            "HEAD"
+        } else {
+            "GET"
+        };
+        assert_first_request(&server, &format!("{method} /mock-bucket"), &stderr);
+    }
+}
