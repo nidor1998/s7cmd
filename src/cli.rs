@@ -1325,6 +1325,28 @@ mod tests {
         }
     }
 
+    /// `env_var_name` must return the names the pinned libraries declare: a
+    /// removed variable under another name would be ignored without an error.
+    #[test]
+    fn env_var_names_match_the_declared_ones() {
+        let mut checked = 0;
+        for sub in Cli::command().get_subcommands() {
+            for arg in sub.get_arguments() {
+                if let Some(env) = arg.get_env() {
+                    assert_eq!(
+                        env,
+                        env_var_name(arg).as_str(),
+                        "{} --{}",
+                        sub.get_name(),
+                        arg.get_id()
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
     /// Every subcommand that has a version ID option rejects an empty value.
     #[test]
     fn empty_version_id_is_rejected_in_every_subcommand() {
