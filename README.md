@@ -964,49 +964,50 @@ That the code was written by AI does not by itself show that it is good or bad. 
 <details>
 <summary>Click to expand the full assessment</summary>
 
-#### What was reviewed
+#### Scope and test results
 
-I reviewed s7cmd 1.12.0 at commit `746f7b9b` on 2026-12-22. The review included all 56 commands, the build configuration, the CI workflows and all 186 tracked Rust files (`build.rs`, 86 under `src/` and 99 under `tests/`). It included how s7cmd calls the transfer, listing and deletion libraries and the AWS SDK. Those external codebases and the storage services themselves were outside the review.
+I reviewed s7cmd 1.13.0 at commit `310df829` on 2026-12-25. The review covered all [56 commands](src/cli.rs), all 187 tracked Rust files (`build.rs`, 86 under `src/` and 100 under `tests/`), the build configuration and the CI and release workflows. I checked how s7cmd calls its dependencies. The review did not extend to their internal implementations or to the storage services.
 
-#### What the tests establish
+On Apple silicon running macOS, `cargo test --all-features --locked --offline --quiet --no-fail-fast` reported **1,486 passed, 0 failed and 0 ignored** outside the sandbox. An initial sandboxed run had 217 failures, including blocked local servers and certificate access errors. I supplied dummy AWS credentials and loopback endpoints for the rerun. Of the 1,486 executions, 638 came from the binary's unit tests and 848 from integration targets. The latter include 27 tests from `src/cli.rs` that ran again through [the routing tests](tests/cli_routing.rs).
 
-On Apple silicon running macOS, the completed run of `cargo test --all-features --locked --offline --quiet` reported **1,462 passed, 0 failed and 0 ignored**. That includes 633 executions in the binary's unit-test suite and 829 in integration-test targets. Some tests run twice because [the routing tests](tests/cli_routing.rs) also compile `src/cli.rs`. An initial sandboxed run stopped with 54 certificate-store failures and one file-permission assertion failure. The full run passed outside that sandbox.
+Clippy passed for all targets and features with `--cfg e2e_test` and warnings treated as errors. That check included the [live AWS suite](tests/README.md), which defines 264 tests in 29 files. I did not run them against AWS.
 
-The 29 end-to-end (E2E) test files contain 264 test cases behind `cfg(e2e_test)`. They include checks of downloaded bytes, the source and destination after moves, and stored data after dry runs. This review compiled and checked those tests with Clippy but did not run the live AWS suite.
+**Seven tests in the ordinary suite can inherit the machine's AWS settings.** They invoke [versioning](tests/cli_put_bucket_versioning.rs), [acceleration](tests/cli_put_bucket_accelerate_configuration.rs), [request payment](tests/cli_put_bucket_request_payment.rs) or [restore](tests/cli_restore_object.rs) commands without setting their own mock endpoint or requesting a dry run. They check only that the exit code differs from 2, so a passing result does not establish whether S3 accepted a change.
 
-**The default tests can use the machine's AWS settings.** Seven tests in the [versioning](tests/cli_put_bucket_versioning.rs), [acceleration](tests/cli_put_bucket_accelerate_configuration.rs), [request payment](tests/cli_put_bucket_request_payment.rs) and [restore](tests/cli_restore_object.rs) suites invoke commands against `s3://example` or `s3://example/key` without forcing a mock endpoint or a dry run. They only check that the exit code differs from 2. Their passing results do not establish whether a request reached S3 or changed anything.
+#### Combined unit and end-to-end coverage
 
-#### Combined unit and E2E coverage from `lcov.info`
-
-| Measure | Executed / recorded | Coverage |
+| Measure from `lcov.info` | Executed / recorded | Coverage |
 | --- | ---: | ---: |
-| Lines, summed file summaries (`LH/LF`) | 13,389 / 13,629 | 98.24% |
-| Functions, summed file summaries (`FNH/FNF`) | 1,487 / 1,520 | 97.83% |
-| Individual line entries (`DA`) | 12,715 / 12,872 | 98.78% |
-| Individual line entries outside test-only modules | 4,872 / 4,997 | 97.50% |
+| Lines, summed file totals (`LH/LF`) | 13,515 / 13,757 | 98.24% |
+| Functions, summed file totals (`FNH/FNF`) | 1,507 / 1,540 | 97.86% |
+| Individual line records (`DA`) | 12,838 / 12,996 | 98.78% |
+| Individual line records outside `#[cfg(test)]` modules | 4,949 / 5,075 | 97.52% |
 
-The report covers 84 files under `src/`. The two remaining files only declare modules. The file summaries and individual line entries give different totals, so the table shows both counts separately. The last row excludes inline test modules and the test-only signal helper in `main.rs`. Among the 125 remaining lines with no recorded hit are error paths for inspecting a move's source, handling a failed batch reader and setting annotation file permissions.
+The supplied report lists 84 files under `src/`. The other two only declare modules. The file totals differ from the individual line counts, so the table reports both. Excluding test code leaves 126 lines without a recorded hit, including error handling for a failed source inspection during a move, a panic in the batch reader and a failure to set file permissions.
 
-The supplied report does not identify the source commit or separate the unit and E2E runs. It contains no branch measurements or test pass counts. Coverage shows which code ran. It cannot tell how often a real transfer will succeed or whether every result was checked.
+The report does not separate unit and end-to-end results or identify the source revision. It contains no branch measurements or test pass counts. Coverage measures which code ran. It cannot establish how often real transfers succeed.
 
-#### What happens when something goes wrong
+#### What the code and local tests showed
 
-- **Choosing a destination.** An explicit endpoint takes precedence over [profile settings](src/profile_settings.rs). If adding profile options causes a parsing error, s7cmd falls back to the original arguments. When using a custom storage service, confirm the endpoint before making changes.
-- **Copies and moves.** [`cp --skip-existing`](src/util_bin/cli/cp.rs) stops if S3 denies the destination check. [`mv`](src/util_bin/cli/mv.rs) copies first, then deletes the source. It rejects a move to the same bucket and key on the same endpoint unless a specific non-`null` source version is selected. A failed copy, cancellation detected before deletion or a verification warning stops the delete. `--no-fail-on-verify-error` overrides the warning safeguard. If deletion fails, s7cmd does not undo the copy.
-- **Bulk deletion.** In a [local sync test](tests/cli_sync_local.rs), `sync --delete` encountered an unreadable source directory, returned 1 and left every destination file in place. In a [mock S3 test](tests/cli_clean.rs) with two listed objects, `clean --max-delete 1` sent a deletion request and returned warning code 3. A warning can follow an actual change.
-- **Bucket settings.** [`create-bucket --tagging`](src/util_bin/cli/create_bucket.rs) creates the bucket and applies tags in separate requests. If tagging fails after creation, the command returns 3 and leaves the bucket in place. [`put-bucket-policy --dry-run`](src/util_bin/cli/put_bucket_policy.rs) reads the policy text without parsing its JSON or submitting it to S3. A successful preview leaves the policy's validity and effect on access untested.
-- **Downloaded annotations.** [`get-object-annotation`](src/util_bin/cli/get_object_annotation.rs) writes to a temporary file and checks it before replacing the destination. A checksum mismatch stops replacement. If no usable checksum or ETag is available, the command can save the file, log a warning and return 0. A successful exit alone cannot establish that the contents were verified.
+An exit code of 0 means the command reported success. The following cases show why it also matters to check the files and warnings.
 
-#### Two batch behaviors reproduced with local files
+- **Listing and destination selection.** [A mock server](tests/cli_sigint_exit_code.rs) served all three pages of a listing and `ls` returned 0. For S3 Express directory buckets, [the parser](src/cli.rs) converts an access point ARN to its name and drops the account and region from that identifier. [A mock test](tests/cli_sync_fake_s3.rs) confirmed that `ls` and `sync` sent the name and preserved the prefix `dir/data#old/`. Check the configured region before making changes.
+- **Copies and moves.** In [mock server tests](tests/cli_sigint_exit_code.rs), files downloaded by `cp` and `mv` matched the original. A completed move requested deletion of the source. Interrupting a stalled move returned 130 and sent no delete request. A [move onto the same object through two server names](tests/cli_mv_self_move.rs) stopped after two metadata requests. [The move command](src/util_bin/cli/mv.rs) blocks deletion after a verification warning unless `--no-fail-on-verify-error` is set. If deletion fails, the command does not undo the copy.
+- **Synchronization and deletion.** In [local tests](tests/cli_sync_local.rs), `sync --delete` left all three destination files in place when it could not read a source directory. When a destination directory was unreadable, it deleted a stale file elsewhere and returned warning code 3. In a [mock test](tests/cli_clean.rs), `clean --force --max-delete 1` sent a deletion request before returning 3. A warning can mean data has already changed.
+- **Download integrity.** When a mock server failed the second part of a [multipart download](tests/cli_sync_fake_s3.rs), `sync` returned 1 and left no output file. For [object annotations](src/util_bin/cli/get_object_annotation.rs), a checksum mismatch preserved the previous file. With no usable checksum or ETag, [a test](tests/cli_get_object_annotation.rs) showed that the command saved the data, warned that it could not verify the contents and returned 0.
 
-1. [`batch-run --check-format`](src/batch_run/mod.rs) accepted a two-line script containing a local `sync` followed by `put-bucket-versioning s3://example --dry-run`. Execution copied the file, then returned 2 because the second line lacked `--enabled` or `--suspended`. The copy remained. Some checks happen only when a command runs, and a later failure does not undo earlier work.
-2. With `--auto-complete-shell bash` before a local `sync` command, [standalone s7cmd](src/main.rs) printed a completion script and copied nothing. The same arguments on a batch line **ran the sync and copied the file**. Both ordinary and streaming batches showed this behavior.
+#### Four limits reproduced with local inputs
+
+1. **A batch line can delete files even with shell completion selected.** With `--auto-complete-shell bash` before `sync --allow-both-local-storage` and `--delete` enabled, [standalone s7cmd](src/main.rs) printed shell completions and left the destination unchanged. [Batch execution](src/batch_run/mod.rs) copied the source file and deleted a file present only at the destination. Both ordinary and streaming batches returned 0.
+2. **The format check misses some required options.** `batch-run --check-format` accepted a local sync followed by `put-bucket-versioning s3://example --dry-run`. During execution, [the second command](src/dispatch.rs) required `--enabled` or `--suspended` and returned 2. The first command's copy remained.
+3. **A preview can accept unusable input.** [`cp --dry-run`](src/util_bin/cli/mod.rs) returned 0 for a missing local source file. [`put-bucket-policy --dry-run`](src/util_bin/cli/put_bucket_policy.rs) returned 0 for a file containing invalid JSON. Neither result established that the operation would succeed.
+4. **A malformed batch line can expose a secret in the error log.** When the first word was `--target-secret-access-key=DUMMY_VALUE` with no command name, [the batch logger](src/batch_run/executor.rs) masked the value in the `raw` field but printed it in the `command` field. This occurred in both plain text and JSON. Keep credentials out of batch files.
 
 #### Conclusion: can s7cmd be relied on?
 
-**Yes for routine listing and copying when you can check the result. For work that could erase the only copy of a file, I would not rely on s7cmd alone.** Keep a recoverable copy, preview changes where supported and check what actually changed before retrying a failed operation.
+**Yes, for routine listing and copying when you can check the result.** I would not trust an unattended move, deletion or batch job with the only copy of a file. Keep a separate recoverable copy. After a warning or failure, check both locations before retrying.
 
-**Reliability rating — 7/10.** This is a judgment about unattended use. The tests demonstrate safeguards against unintended deletion and compare copied files with their originals. I deducted one point each for differences between batch and standalone execution, changes that can remain after a failure, and annotation downloads that can report success without verifying the contents. The score does not predict the chance of a transfer succeeding.
+**Reliability rating — 7/10.** The file comparisons and the safeguards observed during failed and interrupted transfers support routine use. I deducted one point each for unexpected batch execution, incomplete checks before changes and the risk of exposing a credential in an error log. This score is a judgment. It does not predict the chance of a transfer succeeding.
 
 </details>
 
