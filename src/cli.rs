@@ -681,12 +681,11 @@ where
 /// `sync` and `clean` may delete more objects than before.
 ///
 /// The list is the union of the ones in s3sync, s3util-rs, s3rm-rs and
-/// s3ls-rs (unreleased after 1.66.0, 1.13.0, 1.9.0 and 1.5.0). s7cmd and the
+/// s3ls-rs (1.67.0, 1.14.0, 1.10.0 and 1.6.0). s7cmd and the
 /// standalone tools agree, except that `DISABLE_STALLED_STREAM_PROTECTION` is
 /// also rejected by `clean` and `ls`, while s3rm and s3ls still read it:
-/// s7cmd treats the option the same in every subcommand. The pinned releases
-/// still declare most of the variables with clap's `env` attribute, which
-/// [`clear_removed_env`] clears.
+/// s7cmd treats the option the same in every subcommand, and
+/// [`clear_removed_env`] clears clap's `env` attribute that they declare.
 ///
 /// `STORAGE_CLASS` applies only to `ls` (see [`is_removed_env_var`]).
 /// `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` are not included,
@@ -841,8 +840,8 @@ const REMOVED_ENV_VARS: &[&str] = &[
 ];
 
 /// Environment variables that the AWS SDK reads itself, with `~` expanded
-/// and a missing file ignored. The pinned releases also read them into the
-/// options of the same name, whose path is used as is.
+/// and a missing file ignored. They must not be read into the options of the
+/// same name, whose path is used as is.
 const SDK_FILE_ENV_VARS: &[&str] = &["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"];
 
 /// Whether `name` is a removed environment variable of `subcommand`.
@@ -953,8 +952,8 @@ fn check_removed_env_vars_of(
 
 /// Move the options that some subcommands list in another section of `--help`
 /// than `sync`, `cp` and `mv` do, so that the section tells whether an option
-/// is read from the environment. s3util-rs has the same change (unreleased
-/// after 1.13.0); s3rm-rs and s3ls-rs do not.
+/// is read from the environment. s3util-rs has the same change since 1.14.0;
+/// s3rm-rs and s3ls-rs do not.
 fn correct_help_headings(sub: clap::Command) -> clap::Command {
     sub.mut_args(|a| match a.get_id().as_str() {
         "disable_stalled_stream_protection" => a.help_heading("Advanced"),
@@ -967,8 +966,7 @@ fn correct_help_headings(sub: clap::Command) -> clap::Command {
 
 /// Reject an empty `--source-version-id` / `--target-version-id` (e.g. from an
 /// unset shell variable): `rm` and others would act on the current version
-/// instead of the intended one. s3util-rs has the same change (unreleased
-/// after 1.13.0).
+/// instead of the intended one. s3util-rs has the same change since 1.14.0.
 fn reject_empty_version_ids(sub: clap::Command) -> clap::Command {
     sub.mut_args(|a| match a.get_id().as_str() {
         "source_version_id" | "target_version_id" => {

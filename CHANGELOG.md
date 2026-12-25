@@ -5,7 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.13.0] - 2026-12-25
+
+Brings in s3sync 1.67.0, s3util-rs 1.14.0, s3rm-rs 1.10.0 and s3ls-rs 1.6.0. Contains breaking changes: most options are
+no longer read from environment variables, and an empty version ID is rejected.
+
+**Upgrade notes:**
+
+- **Breaking:** s7cmd exits with an error if an environment variable that is no longer read is set (see *Changed*).
+- If you use `--aws-config-file` / `--aws-shared-credentials-file` without `--source-profile` / `--target-profile`,
+  check the profile in `AWS_PROFILE` (otherwise `default`) in those files before updating: it is now used (see *Fixed*).
+
+### Fixed
+
+#### All subcommands
+
+- `--aws-config-file` / `--aws-shared-credentials-file` were ignored without `--source-profile` / `--target-profile` (in
+  the subcommands other than `sync`, `clean` and `ls`, only with access keys or `--source-no-sign-request` /
+  `--target-no-sign-request`). The endpoint URL, the region and the credentials were silently read from the default
+  files (`~/.aws/config`, `~/.aws/credentials`) instead, so s7cmd could transfer or delete objects in a different
+  storage than intended. The custom files are now always read, including `s3.addressing_style`.
+
+#### sync
+
+- `--server-side-copy` failed on an archived source object (e.g. in Glacier Flexible Retrieval or Deep Archive, and not
+  restored), even with `--ignore-glacier-warnings`. Such an object is now skipped with a warning, or silently with
+  `--ignore-glacier-warnings`, as without `--server-side-copy`.
 
 ### Changed
 
@@ -34,6 +59,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejected with exit code `2`. Previously, `rm` could delete the current version instead of the intended one, and `mv`
   of an object onto itself skipped the self-move check and could delete the only copy. Omit the option to use the
   current version.
+- s3sync `v1.66.0 -> v1.67.0`
+- s3util-rs `v1.13.0 -> v1.14.0`
+- s3rm-rs `v1.9.0 -> v1.10.0`
+- s3ls-rs `v1.5.0 -> v1.6.0`
+- aws-sdk-s3 `v1.166.0` (unchanged)
+- Updated other dependencies
+
+### Underlying libraries
+
+```toml
+s3sync = "=1.67.0"
+s3util-rs = "=1.14.0"
+s3rm-rs = "=1.10.0"
+s3ls-rs = "=1.6.0"
+```
 
 ## [1.12.0] - 2026-12-22
 
